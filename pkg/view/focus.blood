@@ -7,6 +7,8 @@ pub fn focus_after(s: view.State, msg: view.Msg) -> Option<ui.Id> {
     let chats = ui.key("root").child("window").child("sidebar").child("chats")
     match msg {
         .NewChat | .Write | .ChooseFolder | .ClearFolder => .Some(view.composer_id())
+        // Send turns into Stop under the keyboard, where the next space typed would end the reply.
+        .Send | .Stop | .ToggleThinking => .Some(view.composer_id())
         // The next change must not find the keyboard on its Allow button.
         .AnswerChange { .. } => .Some(view.composer_id())
         .AskDelete { id, keyed } => if keyed { .Some(chats.child("confirm").index(id).child("no")) } else { .None }

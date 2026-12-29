@@ -65,6 +65,39 @@ test "deleting with the mouse gives the cursor back to the composer" {
     }
 }
 
+test "words typed after a click on Send go into the composer, and a space doesn't stop the reply" {
+    let d = a_desk()
+    let w = writing(mut d)
+    type_in(mut w, mut d, "First question")
+    assert click(mut w, mut d, bar_id().child("send"))
+    // What the app does on Send. The button under the mouse is Stop from here on.
+    d.s.composer.clear()
+    d.s.replying = true
+    d.s.replying_in = 11
+    show(mut w, d)
+    d.sent.clear()
+    type_in(mut w, mut d, "hi")
+    press(mut w, mut d, .Space, NONE)
+    type_in(mut w, mut d, "there")
+    assert !d.sent.contains("stop")
+    assert d.s.composer.value == "hi there" && d.s.composer.focused
+}
+
+test "words typed after a click on Stop or Think go into the composer" {
+    for (button, replying, said) in [("send", true, "stop"), ("think", false, "think")] {
+        let d = a_desk()
+        d.s.replying = replying
+        d.s.replying_in = 11
+        let w = writing(mut d)
+        assert click(mut w, mut d, bar_id().child(button))
+        assert d.sent == [said.clone()]
+        d.s.replying = false
+        show(mut w, d)
+        type_in(mut w, mut d, "next")
+        assert d.s.composer.value == "next" && d.s.composer.focused
+    }
+}
+
 test "the cursor blinks, rests while typing, and stops after a while so that an idle window sleeps" {
     let d = view.Draft {}
     assert !d.blinks() && !cursor_lit(d)
