@@ -9,6 +9,11 @@ priv const CODE_PAD: f32 = 14.0
 priv const CELL_PT: f32 = 14.0
 priv const CELL_LINE: f32 = 21.0
 priv const CELL_PAD: f32 = 12.0
+/// A column gets at least this much for its text, or its longest word up to `WORD_MOST`.
+priv const CELL_LEAST: f32 = 72.0
+priv const WORD_MOST: f32 = 140.0
+/// Space between the rows of a table too wide for columns.
+priv const GROUP_GAP: f32 = 18.0
 priv const THOUGHT_PT: f32 = 13.5
 priv const THOUGHT_LINE: f32 = 21.0
 priv const THOUGHT_HEAD: f32 = 26.0
@@ -16,6 +21,8 @@ priv const BUBBLE_X: f32 = 15.0
 priv const BUBBLE_Y: f32 = 9.0
 priv const FOOT_H: f32 = 28.0
 priv const LIST_STEP: f32 = 26.0
+/// What each digit past the first adds to the margin of a numbered list.
+priv const DIGIT_W: f32 = 9.5
 priv const QUOTE_STEP: f32 = 16.0
 /// Lines of reasoning shown while it is being written, and after.
 priv const THOUGHTS_LIVE: u64 = 6
@@ -25,20 +32,43 @@ priv const THOUGHTS_DONE: u64 = 3
 priv struct Cell { rich: Rich, lines: Vec<Line> }
 
 @derive(Eq, Show)
-priv struct TableRow { cells: Vec<Cell>, h: f32 }
+priv struct TableRow {
+    cells: Vec<Cell>
+    /// Extra space before the row. `h` includes it.
+    above: f32
+    h: f32
+}
+
+/// How far a block is set in: the lists and quotes around it, and the digits its lists need room for.
+@derive(Copy, Eq, Show)
+priv struct Margin { depth: u64 = 0, quotes: u64 = 0, digits: u64 = 0 }
+
+priv fn margin_of(p: Placed) -> Margin { Margin { depth: p.depth, quotes: p.quotes, digits: p.digits } }
+
+/// The space a list's bullets or numbers stand in, with that of the lists around it.
+priv fn gutter_of(m: Margin) -> f32 { m.depth.to_f32() * LIST_STEP + m.digits.to_f32() * DIGIT_W }
+
+priv fn indent_of(m: Margin) -> f32 { gutter_of(m) + m.quotes.to_f32() * QUOTE_STEP }
 
 @derive(Eq, Show)
 priv enum Piece {
-    Prose { rich: Rich, lines: Vec<Line>, pt: f32, line_h: f32, marker: str, depth: u64, quotes: u64, rtl: bool }
-    Code { lang: str, text: str, shown: str, lines: Vec<Line>, depth: u64, quotes: u64 }
-    Table { rows: Vec<TableRow>, widths: Vec<f32> }
+    Prose { rich: Rich, lines: Vec<Line>, pt: f32, line_h: f32, marker: str, margin: Margin, rtl: bool }
+    Code { lang: str, text: str, shown: str, lines: Vec<Line>, margin: Margin }
+    Table { rows: Vec<TableRow>, widths: Vec<f32>, margin: Margin }
     Rule
     /// The user's words, in a bubble `w` points wide.
     Bubble { text: str, lines: Vec<Line>, w: f32, rtl: bool }
     /// The model's reasoning. `hidden` lines are left out, before the shown ones while it is live.
     Thoughts { text: str, lines: Vec<Line>, live: bool, open: bool, hidden: u64, rtl: bool }
-    /// Under a finished reply: its numbers, and Copy.
-    Foot { facts: str, copy: str }
+    /// Something the model did in the project folder.
+    Call { line: CallLine }
+    /// The change that a call made or wanted to make.
+    Diff { at: view.CallSpot, diff: DiffView }
+    /// A change that waits for the user.
+    Ask { card: Card }
+    /// Under a finished reply: how many files it changed when it had a folder, its numbers, and Copy.
+    /// The files get a line of their own when `apart`.
+    Foot { work: Option<u64>, facts: str, copy: str, apart: bool }
     /// The reply is on its way.
     Working { label: str }
     /// A reply that ended without a word.
@@ -57,7 +87,6 @@ priv struct Row {
 }
 
 /// What laying out a message needs to know besides the message.
-@derive(Copy)
 priv struct Setting {
     chat: u64
     width: f32
@@ -66,6 +95,9 @@ priv struct Setting {
     /// The engine is still loading its model, so the live reply has to wait.
     loading: bool
     open: Option<view.Spot>
+    open_call: Option<view.CallSpot> = .None
+    /// The height of the conversation on screen.
+    height: f32 = 0.0
 }
 
 /// Collects one message's rows.
@@ -84,12 +116,33 @@ priv fn widest(lines: Vec<Line>) -> f32 {
     w
 }
 
-priv fn lay_message(mut w: Widths, mut v: ui.View<view.Msg>, m: domain.ChatMessage, message: u64, set: Setting) -> Stack {
+priv fn lay_message(mut w: Widths, mut v: ui.View<view.Msg>, c: domain.Conversation, message: u64, set: Setting) -> Stack {
     let st = Stack { message }
-    // The space between turns. A reply sits closer to its question than to the next one.
-    let gap: f32 = if message == 0 { 28.0 } else if m.role is .User { 34.0 } else { 22.0 }
-    if m.role is .User { lay_bubble(mut w, mut v, m.text, gap, set, mut st) } else { lay_reply(mut w, mut v, m, gap, set, mut st) }
+    let m = c.messages[message]
+    // The space between turns. A reply sits closer to its question than to the next one, and the steps
+    // of one reply closer still.
+    let gap: f32 = if message == 0 { 28.0 } else if m.role is .User { 34.0 } else if follows_step(c, message) { 8.0 } else { 22.0 }
+    if m.role is .User { lay_bubble(mut w, mut v, m.text, gap, set, mut st) } else { lay_reply(mut w, mut v, c, message, gap, set, mut st) }
     st
+}
+
+/// Whether this message goes on with the reply that the one before it began.
+priv fn follows_step(c: domain.Conversation, message: u64) -> bool {
+    message > 0 && message < c.messages.len() && c.messages[message].role is .Assistant && c.messages[message - 1].role is .Assistant
+}
+
+/// The text of a whole reply, from its first step up to the message `last`.
+priv fn reply_text(c: domain.Conversation, last: u64) -> str {
+    let from = last
+    while follows_step(c, from) { from -= 1 }
+    let out = ""
+    for i in from..last + 1 {
+        let text: view str = std.text.trim_view(c.messages[i].text)
+        if text.is_empty() { continue }
+        if !out.is_empty() { out.push("\n\n") }
+        out.push(text)
+    }
+    out
 }
 
 priv fn lay_bubble(mut w: Widths, mut v: ui.View<view.Msg>, said: str, gap: f32, set: Setting, mut st: Stack) {
@@ -105,7 +158,8 @@ priv fn lay_bubble(mut w: Widths, mut v: ui.View<view.Msg>, said: str, gap: f32,
     push_row(mut st, gap, h, .Bubble { text: move text, lines: move lines, w: bubble_w, rtl })
 }
 
-priv fn lay_reply(mut w: Widths, mut v: ui.View<view.Msg>, m: domain.ChatMessage, gap: f32, set: Setting, mut st: Stack) {
+priv fn lay_reply(mut w: Widths, mut v: ui.View<view.Msg>, c: domain.Conversation, message: u64, gap: f32, set: Setting, mut st: Stack) {
+    let m = c.messages[message]
     let live = set.live == .Some(st.message)
     let has_text = !std.text.trim_view(m.text).is_empty()
     let above = gap
@@ -121,18 +175,60 @@ priv fn lay_reply(mut w: Widths, mut v: ui.View<view.Msg>, m: domain.ChatMessage
             above = 0.0
         }
     }
+    if !m.calls.is_empty() {
+        lay_calls(mut w, mut v, m, if st.rows.len() > 0 { 8.0 } else { above }, set, mut st)
+        above = 0.0
+    }
     if live {
-        // Reasoning that is being written carries its own sign of life.
-        if st.rows.len() > 0 && !has_text { return }
-        let label = if set.loading { "Loading the model" } else if has_text { "Writing" } else { "Reading your message" }
+        // Reasoning that is being written, and a call that is being carried out, show it themselves.
+        if active_call(m) is .Some(_) || m.calls.is_empty() && st.rows.len() > 0 && !has_text { return }
+        // A model can write a whole file before anything of it arrives here, so this must not sound like less.
+        let label = if set.loading { "Loading the model" } else if !c.folder.is_empty() { "Working" } else if has_text { "Writing" } else { "Reading your message" }
         push_row(mut st, if above > 0.0 { above } else { 10.0 }, FOOT_H, .Working { label })
         return
     }
-    if !has_text {
+    // Only the last step has the numbers and Copy, so that the steps read as one reply.
+    if follows_step(c, message + 1) { return }
+    if !has_text && m.calls.is_empty() {
         push_row(mut st, above, BODY_LINE, .Nothing { label: if m.stopped { "Stopped before it answered" } else { "The model answered with nothing" } })
-        return
+        if c.folder.is_empty() { return }
     }
-    push_row(mut st, 8.0, FOOT_H, .Foot { facts: facts_of(m), copy: m.text.clone() })
+    let (facts, copy) = (facts_of(m), reply_text(c, message))
+    let work: Option<u64> = if c.folder.is_empty() { .None } else { .Some(files_changed(c, message)) }
+    if work is .None && facts.is_empty() && copy.is_empty() { return }
+    let apart = false
+    if work is .Some(n) {
+        learn(mut w, mut v, facts)
+        // Beside the words there are an icon, two gaps and the Copy button.
+        apart = !facts.is_empty() && words_room(w, work_words(n), .Strong) + words_room(w, facts, .Body) + 130.0 > set.width
+    }
+    push_row(mut st, 8.0, if apart { 2.0 * FOOT_H - 4.0 } else { FOOT_H }, .Foot { work, facts, copy, apart })
+}
+
+/// How many files the reply that ends with the message `last` changed. This counts what was done, because
+/// models sometimes say they changed something when they didn't.
+priv fn files_changed(c: domain.Conversation, last: u64) -> u64 {
+    let from = last
+    while follows_step(c, from) { from -= 1 }
+    let paths: Vec<str> = []
+    for i in from..last + 1 {
+        for call in c.messages[i].calls {
+            if call.state != .Done { continue }
+            if call.change is .Some(change) { if !paths.contains(change.path) { paths.push(change.path.clone()) } }
+        }
+    }
+    paths.len()
+}
+
+priv fn work_words(files: u64) -> str {
+    if files == 0 { "No files were changed" } else if files == 1 { "Changed 1 file" } else { "Changed $files files" }
+}
+
+/// The width of small text on one line.
+priv fn words_room(w: Widths, text: str, face: Face) -> f32 {
+    let r = Rich {}
+    append(mut r, text, face)
+    room_of(w, r, SMALL_PT, 0, text.len())
 }
 
 /// "24.3 tokens per second, first after 0.4 s", as far as it is known.
@@ -203,11 +299,10 @@ priv fn heading_size(level: u64) -> (f32, f32) {
     if level == 1 { (21.0, 30.0) } else if level == 2 { (18.0, 27.0) } else { (BASE_PT, BODY_LINE) }
 }
 
-priv fn indent_of(depth: u64, quotes: u64) -> f32 { depth.to_f32() * LIST_STEP + quotes.to_f32() * QUOTE_STEP }
-
 priv fn lay_block(mut w: Widths, mut v: ui.View<view.Msg>, p: Placed, above: f32, width: f32, mut st: Stack) {
     let gap = above + p.gap
-    let room = width - indent_of(p.depth, p.quotes)
+    let margin = margin_of(p)
+    let room = width - indent_of(margin)
     match p.block {
         .Prose { rich, level, marker } => {
             learn(mut w, mut v, rich.text)
@@ -215,7 +310,7 @@ priv fn lay_block(mut w: Widths, mut v: ui.View<view.Msg>, p: Placed, above: f32
             let lines = wrap(w, rich.text, rich.spans, pt, room)
             let h = height_of(lines, line_h)
             push_row(mut st, gap, h, .Prose {
-                rich: rich.clone(), lines: move lines, pt, line_h, marker: marker.clone(), depth: p.depth, quotes: p.quotes, rtl: is_rtl(rich.text)
+                rich: rich.clone(), lines: move lines, pt, line_h, marker: marker.clone(), margin, rtl: is_rtl(rich.text)
             })
         }
         .Code { lang, text } => {
@@ -224,65 +319,98 @@ priv fn lay_block(mut w: Widths, mut v: ui.View<view.Msg>, p: Placed, above: f32
             let all = [Span { from: 0, to: shown.len(), face: .Mono }]
             let lines = wrap(w, shown, all, CODE_PT, room - 2.0 * CODE_PAD)
             let h = CODE_HEAD + height_of(lines, CODE_LINE) + CODE_PAD
-            push_row(mut st, gap, h, .Code { lang: lang.clone(), text: text.clone(), shown: move shown, lines: move lines, depth: p.depth, quotes: p.quotes })
+            push_row(mut st, gap, h, .Code { lang: lang.clone(), text: text.clone(), shown: move shown, lines: move lines, margin })
         }
-        .Table { rows, cols } => lay_table(mut w, mut v, rows, cols, gap, width, mut st)
+        .Table { rows, cols } => lay_table(mut w, mut v, rows, cols, gap, margin, width, mut st)
         .Rule => push_row(mut st, gap, 1.0, .Rule)
     }
 }
 
-priv fn lay_table(mut w: Widths, mut v: ui.View<view.Msg>, rows: Vec<Vec<Rich>>, cols: u64, gap: f32, width: f32, mut st: Stack) {
+priv fn lay_table(mut w: Widths, mut v: ui.View<view.Msg>, rows: Vec<Vec<Rich>>, cols: u64, gap: f32, margin: Margin, width: f32, mut st: Stack) {
     if cols == 0 { return }
+    let room = width - indent_of(margin)
     let natural: Vec<f32> = []
-    for _c in 0..cols { natural.push(0.0) }
+    let least: Vec<f32> = []
+    for _c in 0..cols { natural.push(0.0); least.push(0.0) }
     for row in rows {
         for c in 0..cols {
             learn(mut w, mut v, row[c].text)
             let one = wrap(w, row[c].text, row[c].spans, CELL_PT, 100_000.0)
             natural[c] = std.num.max<f32>(natural[c], widest(one).ceil() + 1.0 + 2.0 * CELL_PAD)
+            let word = longest_word(w, row[c].text, row[c].spans, CELL_PT, WORD_MOST).ceil() + 1.0
+            least[c] = std.num.max<f32>(least[c], std.num.max<f32>(word, CELL_LEAST) + 2.0 * CELL_PAD)
         }
     }
-    let widths = fit_columns(natural, width)
-    let out: Vec<TableRow> = []
-    let h: f32 = 0.0
-    for row in rows {
-        let cells: Vec<Cell> = []
-        let tallest: u64 = 1
-        for c in 0..cols {
-            let lines = wrap(w, row[c].text, row[c].spans, CELL_PT, widths[c] - 2.0 * CELL_PAD)
-            tallest = std.num.max<u64>(tallest, lines.len())
-            cells.push(Cell { rich: row[c].clone(), lines: move lines })
-        }
-        let row_h = tallest.to_f32() * CELL_LINE + 15.0
-        h += row_h
-        out.push(TableRow { cells: move cells, h: row_h })
+    let least_total: f32 = 0.0
+    for c in 0..cols {
+        least[c] = std.num.min<f32>(least[c], natural[c])
+        least_total += least[c]
     }
-    push_row(mut st, gap, h, .Table { rows: move out, widths: move widths })
+    if least_total <= room {
+        lay_rows(w, rows, fit_columns(natural, least, room), rows.len(), gap, margin, mut st)
+        return
+    }
+    // Too wide to read side by side, so each row becomes a list of its own.
+    let head: f32 = 0.0
+    for name in rows[0] { head = std.num.max<f32>(head, widest(wrap(w, name.text, name.spans, CELL_PT, 100_000.0)).ceil() + 1.0 + 2.0 * CELL_PAD) }
+    head = std.num.min<f32>(head, (room / 3.0).floor())
+    lay_rows(w, unfold(rows, cols), [head, room - head], cols, gap, margin, mut st)
 }
 
-/// Column widths that fit `width`: narrow columns keep what they need, wide ones share the rest.
-priv fn fit_columns(natural: Vec<f32>, width: f32) -> Vec<f32> {
-    let out = natural.clone()
-    let total: f32 = 0.0
-    for n in natural { total += n }
-    if total <= width { return out }
-    let left = width
-    let open = natural.len()
-    let settled: Vec<bool> = []
-    for _n in natural { settled.push(false) }
-    let moved = true
-    while moved && open > 0 {
-        moved = false
-        let share = left / open.to_f32()
-        for i in 0..natural.len() {
-            if !settled[i] && natural[i] <= share {
-                settled[i] = true
-                left -= natural[i]
-                open -= 1
-                moved = true
-            }
+/// A wide table turned into a column of headers and a column of values, one group for each row.
+priv fn unfold(rows: Vec<Vec<Rich>>, cols: u64) -> Vec<Vec<Rich>> {
+    let out: Vec<Vec<Rich>> = []
+    for r in 1..std.num.max<u64>(rows.len(), 2) {
+        for c in 0..cols {
+            let value = if r < rows.len() { rows[r][c].clone() } else { Rich {} }
+            out.push([rows[0][c].clone(), move value])
         }
     }
-    for i in 0..natural.len() { if !settled[i] { out[i] = (left / open.to_f32()).floor() } }
     out
+}
+
+/// Lays out rows of cells. `group` rows belong together, with more space before the next ones.
+priv fn lay_rows(w: Widths, rows: Vec<Vec<Rich>>, widths: Vec<f32>, group: u64, gap: f32, margin: Margin, mut st: Stack) {
+    let out: Vec<TableRow> = []
+    let h: f32 = 0.0
+    for r in 0..rows.len() {
+        let cells: Vec<Cell> = []
+        let tallest: u64 = 1
+        for c in 0..widths.len() {
+            let rich = rows[r][c].clone()
+            let lines = wrap(w, rich.text, rich.spans, CELL_PT, widths[c] - 2.0 * CELL_PAD)
+            tallest = std.num.max<u64>(tallest, lines.len())
+            cells.push(Cell { rich: move rich, lines: move lines })
+        }
+        let above: f32 = if r > 0 && r % group == 0 { GROUP_GAP } else { 0.0 }
+        let row_h = above + tallest.to_f32() * CELL_LINE + 15.0
+        h += row_h
+        out.push(TableRow { cells: move cells, above, h: row_h })
+    }
+    push_row(mut st, gap, h, .Table { rows: move out, widths: widths.clone(), margin })
+}
+
+/// Column widths that fit `width`: narrow columns keep what they need, wide ones share the rest,
+/// and none gets less than its `least`.
+priv fn fit_columns(natural: Vec<f32>, least: Vec<f32>, width: f32) -> Vec<f32> {
+    // Every column is as wide as one common limit lets it be. Halving the range finds that limit.
+    let low: f32 = 0.0
+    let high: f32 = 0.0
+    for n in natural { high = std.num.max<f32>(high, n) }
+    if total_width(natural, least, high) <= width { return natural.clone() }
+    for _i in 0..24u64 {
+        let mid = (low + high) / 2.0
+        if total_width(natural, least, mid) <= width { low = mid } else { high = mid }
+    }
+    let out: Vec<f32> = []
+    for i in 0..natural.len() { out.push(limited(natural[i], least[i], low).floor()) }
+    out
+}
+
+priv fn limited(natural: f32, least: f32, limit: f32) -> f32 { std.num.min<f32>(natural, std.num.max<f32>(least, limit)) }
+
+priv fn total_width(natural: Vec<f32>, least: Vec<f32>, limit: f32) -> f32 {
+    let total: f32 = 0.0
+    for i in 0..natural.len() { total += limited(natural[i], least[i], limit) }
+    total
 }

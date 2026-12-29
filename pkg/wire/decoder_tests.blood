@@ -409,3 +409,42 @@ test "an odd token count doesn't spoil a reply" {
     assert joined(events) == ("fine", "")
     assert events[events.len() - 1] == Event.Done("stop")
 }
+
+priv fn call_part(index: u64, id: str, name: str, args: str) -> str {
+    let head = if id.is_empty() { "" } else { "\"id\":\"$id\",\"type\":\"function\"," }
+    let named = if name.is_empty() { "" } else { "\"name\":\"$name\"," }
+    "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":$index,${head}\"function\":{${named}\"arguments\":${std.json.encode(args)}}}]},\"finish_reason\":null}]}\n\n"
+}
+
+priv fn wants_tools() -> str { "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n${usage()}data: [DONE]\n\n" }
+
+test "a tool call arrives whole, after the text and before the end" {
+    let body = "${delta("Let me look.")}${call_part(0, "c1", "read_file", "{\"path\":\"a.txt\"}")}${wants_tools()}"
+    let want = [Event.Status(200), Event.Text("Let me look."), Event.Usage(7), Event.Call { id: "c1", name: "read_file", arguments: "{\"path\":\"a.txt\"}" }, Event.Done("tool_calls")]
+    assert decode(to_close(body)) == want
+    assert decode(chunked(body, 7)) == want
+}
+
+test "calls sent in pieces and out of turn are put together" {
+    let body = "${call_part(0, "c1", "write_file", "{\"pa")}${call_part(1, "c2", "list_files", "")}${call_part(0, "", "", "th\":\"x\"}")}${call_part(1, "", "", "{}")}${wants_tools()}"
+    let calls = [e.clone() for e in decode(to_close(body)) if e is .Call { .. }]
+    assert calls == [Event.Call { id: "c1", name: "write_file", arguments: "{\"path\":\"x\"}" }, Event.Call { id: "c2", name: "list_files", arguments: "{}" }]
+}
+
+test "a reply that breaks off never hands over half a call" {
+    let part = call_part(0, "c1", "write_file", "{\"path\":\"x\",\"content\":\"half")
+    for body in [part, "${part}data: {\"error\":{\"message\":\"out of memory\"}}\n\n"] {
+        let events = decode(to_close(body))
+        assert_ends_once(events)
+        assert events[events.len() - 1] is .Failed(_)
+        for e in events { assert !(e is .Call { .. }) }
+    }
+}
+
+test "a flood of calls is refused" {
+    let body = std.text.join([call_part(i, "c$i", "list_files", "{}") for i in 0..200], "")
+    let events = decode(to_close("$body${wants_tools()}"))
+    assert events[events.len() - 1] == Event.Failed(UNREADABLE_MESSAGE)
+    let far = decode(to_close("${call_part(18_446_744_073_709_551_615, "c", "list_files", "{}")}${wants_tools()}"))
+    assert far[far.len() - 1] == Event.Failed(UNREADABLE_MESSAGE)
+}

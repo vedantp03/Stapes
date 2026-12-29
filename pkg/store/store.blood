@@ -19,8 +19,12 @@ pub struct Loaded {
     pub settings: domain.Settings
     /// Newest first.
     pub conversations: Vec<domain.Conversation>
-    /// Files that are damaged, unreadable or from a newer version. They stay on disk untouched.
+    /// Chats that are damaged, unreadable or from a newer version. Their files stay on disk untouched.
     pub skipped: u64
+    /// The folder with the chats is there, but can't be listed.
+    pub chats_unreadable: bool
+    /// The settings are damaged or from a newer version, so these are the defaults.
+    pub settings_unreadable: bool
 }
 
 @derive(std.Json)
@@ -35,20 +39,22 @@ priv struct Saved {
 @derive(Copy, Show)
 priv struct Unusable {}
 
-/// Everything that can be read. What can't be is counted in `skipped`, so one bad file never keeps
-/// the app from opening. Also clears what a crash during an earlier save left behind.
+/// Everything that can be read, and a note of what can't be, so one bad file never keeps the app from
+/// opening. Also clears what a crash during an earlier save left behind.
 pub fn load(root: str) -> store.Loaded needs { std.sys.Fs } {
     clear_leftovers(root)
     clear_leftovers(chats_dir(root))
     let skipped: u64 = 0
+    let chats_unreadable = false
+    let settings_unreadable = false
     let settings = domain.Settings {}
     try {
         if read_saved<domain.Settings>(settings_path(root))? is .Some(found) { settings = found }
-    } catch { std.sys.IoError { .. } | Unusable { .. } => { skipped += 1 } }
+    } catch { std.sys.IoError { .. } | Unusable { .. } => { settings_unreadable = true } }
 
     let conversations: Vec<domain.Conversation> = []
     let names = try { chat_files(root)? } catch { std.sys.IoError { .. } => {
-        skipped += 1
+        chats_unreadable = true
         []
     } }
     for name in names {
@@ -60,7 +66,7 @@ pub fn load(root: str) -> store.Loaded needs { std.sys.Fs } {
         }
     }
     conversations.sort_by { a, b => b.updated_ms.cmp(a.updated_ms).then(b.id.cmp(a.id)) }
-    store.Loaded { settings, conversations, skipped }
+    store.Loaded { settings, conversations, skipped, chats_unreadable, settings_unreadable }
 }
 
 pub fn save_settings(root: str, s: domain.Settings) needs { std.sys.Fs } fails { std.sys.IoError } {

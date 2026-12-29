@@ -8,9 +8,17 @@ priv const FOLDERS: str = "Stapes looks in ~/.stapes/models and in LM Studio's f
 /// A centred panel over a darkened window. Clicking beside it, or Escape, closes it.
 priv fn sheet(mut v: ui.View<view.Msg>, title: str, rescan: bool, l: Look, h: f32, body: |mut ui.View<view.Msg>| -> ()) {
     let shade = v.style(ui.Style { bg: .Some(ui.Color.srgb(0, 0, 0, 0.55)), overlay: true, blocks_input: true })
+    let shade_id = v.scope_id().child("shade")
     v.stack("shade", ui.Box { w: .Fill, h: .Fill, style: shade }) { mut v =>
-        v.on_click(.CloseSheet)
         v.describe(0, "Close")
+        focus_line(mut v, shade_id)
+    }
+    v.on_input { move ev =>
+        match ev.kind {
+            .Down { .. } => .Send(.CloseSheet)
+            .Key { key, .. } => if key is .Enter | .Space { .Send(.CloseSheet) } else { .Pass }
+            _ => .Pass
+        }
     }
     let layer = v.style(ui.Style { overlay: true, blocks_input: false })
     let panel = v.style(ui.Style {
@@ -42,15 +50,9 @@ priv fn size_words(bytes: u64) -> str {
     "${tenths / 10}.${tenths % 10} GB"
 }
 
-/// "32K context", counting in 1024s as model makers do.
-priv fn context_words(tokens: u64) -> str {
-    if tokens == 0 { return "" }
-    if tokens < 1024 { "$tokens token context" } else if tokens < 1024 * 1024 { "${tokens / 1024}K context" } else { "${tokens / (1024 * 1024)}M context" }
-}
-
 priv fn model_facts(m: domain.ModelInfo) -> str {
     let out = ""
-    for part in [one_line(m.quant), if m.size_bytes > 0 { size_words(m.size_bytes) } else { "" }, context_words(m.context_len)] {
+    for part in [one_line(m.quant), if m.size_bytes > 0 { size_words(m.size_bytes) } else { "" }] {
         if part.is_empty() { continue }
         if !out.is_empty() { out.push("  \u{00B7}  ") }
         out.push(part)
@@ -61,7 +63,7 @@ priv fn model_facts(m: domain.ModelInfo) -> str {
 /// A model that can't run, with its reason wrapped to the sheet.
 priv struct Refused { index: u64, reason: str, lines: Vec<Line> }
 
-priv const MODEL_ROW: f32 = 54.0
+priv const MODEL_ROW: f32 = 52.0
 priv const REASON_LINE: f32 = 17.0
 
 priv fn refused_height(r: Refused) -> f32 { 36.0 + height_of(r.lines, REASON_LINE) }
@@ -83,16 +85,16 @@ priv fn refused_models(s: view.State, mut v: ui.View<view.Msg>) -> Vec<Refused> 
 priv fn draw_models(s: view.State, l: Look, mut v: ui.View<view.Msg>) {
     let ready = count_ready(s)
     let refused = refused_models(s, mut v)
-    let rows: f32 = ready.to_f32() * (MODEL_ROW + 2.0) + 20.0
+    let rows: f32 = ready.to_f32() * (MODEL_ROW + ROW_GAP) + 20.0
     if refused.len() > 0 {
         rows += 34.0
-        for r in refused { rows += refused_height(r) + 2.0 }
+        for r in refused { rows += refused_height(r) + ROW_GAP }
     }
     let none = s.models.len() == 0
     let wanted = 55.0 + 39.0 + (if none { 232.0 } else if ready == 0 { rows + 60.0 } else { rows })
     sheet(mut v, "Models", !none, l, std.num.min<f32>(wanted, v.height() - 60.0)) { mut v =>
         if none { no_models(mut v, l) } else {
-            v.scroll("list", ui.Box { h: .Fill, gap: 2.0, pad: ui.Insets.xy(10.0, 10.0) }) { mut v =>
+            v.scroll("list", ui.Box { h: .Fill, gap: ROW_GAP, pad: ui.Insets.xy(10.0, 10.0) }) { mut v =>
                 if ready == 0 {
                     v.col("why", ui.Box { h: .Fixed(58.0), gap: 3.0, pad: ui.Insets.xy(10.0, 6.0) }) { mut v =>
                         line(mut v, "head", "None of these can run yet", 18.0, l.button)
@@ -128,7 +130,8 @@ priv fn no_models(mut v: ui.View<view.Msg>, l: Look) {
 priv fn ready_row(mut v: ui.View<view.Msg>, l: Look, s: view.State, i: u64) {
     let m = s.models[i]
     let chosen = s.model == .Some(i)
-    let style = row_style(mut v, chosen)
+    let id = v.id_at("model", i)
+    let style = row_style(mut v, id, chosen)
     let name = model_name(m)
     v.row_at("model", i, ui.Box { h: .Fixed(MODEL_ROW), gap: 12.0, align: .Center, style, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
         v.on_click(.PickModel { index: i })

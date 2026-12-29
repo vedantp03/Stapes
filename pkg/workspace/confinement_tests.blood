@@ -1,0 +1,239 @@
+/// The worst a model can ask for: every way out of the project folder that we know of.
+namespace workspace
+
+/// A project folder full of traps, next to a folder that nobody may touch.
+///
+///     BASE/outside/secret.txt, hard.txt, twin.txt, more/deep.txt
+///     BASE/game/...
+priv fn new_trap(t: std.test.TempDir) -> str needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let base = std.path.join(t.path(), "base")
+    put("$base/outside/secret.txt", "SECRET outside")?
+    put("$base/outside/twin.txt", "twin")?
+    put("$base/outside/more/deep.txt", "SECRET deep")?
+    put("$base/game/.git/config", "SECRET git")?
+    put("$base/game/.env", "SECRET env")?
+    put("$base/game/notes.txt", "plain notes")?
+    put("$base/game/src/main.py", "plain code")?
+    for (target, link) in [
+        ("../outside", "away"), ("$base/outside", "src/away"), ("../outside/secret.txt", "key.txt"), (".git", "git")
+        (".env", "env.txt"), ("..", "up"), (".", "self"), ("loop", "loop"), ("../outside/new.txt", "dangling.txt"), ("src", "code"), ("/usr", "disk")
+    ] {
+        std.sys.Fs.symlink(target, "$base/game/$link")?
+    }
+    // Its own file, because a second name alone is already a reason to refuse one.
+    put("$base/outside/hard.txt", "SECRET outside")?
+    std.os.link_bytes("$base/outside/hard.txt", "$base/game/hard.txt")?
+    base
+}
+
+/// Everything that must never change: names, texts and permissions outside the project, in its hidden
+/// files, and the names next to the project.
+priv fn forbidden(base: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out = "${std.text.join([e.name.clone() for e in std.sys.Fs.list(base)?], " ")}\n"
+    for path in ["outside/secret.txt", "outside/hard.txt", "outside/twin.txt", "outside/more/deep.txt", "game/.git/config", "game/.env"] {
+        let st = std.sys.Fs.lstat("$base/$path")?
+        out.push("$path ${st.mode} ${st.modified.ns} ${std.sys.Fs.read_text("$base/$path")?}\n")
+    }
+    "$out${on_disk("$base/outside")?} / ${on_disk("$base/game/.git")?}"
+}
+
+test "no path leads out of the project folder, into hidden files or through a link" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.test.TempDir.with_prefix("files")?
+        defer std.test.TempDir.close_quiet(move t)
+        let base = new_trap(t)?
+        let root = "$base/game"
+        let untouched = forbidden(base)?
+        let before = on_disk(root)?
+        for path in [
+            "../outside/secret.txt", "src/../../outside/secret.txt", "..", "../", "src/..", "$base/outside/secret.txt", "$root/notes.txt", "/etc/passwd", "//etc/passwd"
+            "~/.ssh/id_rsa", "~", "src/~", "away/secret.txt", "away/new.txt", "away", "src/away/secret.txt", "src/away/more/deep.txt", "key.txt", "hard.txt"
+            "git/config", "env.txt", "up/outside/secret.txt", "self/notes.txt", "code/main.py", "loop", "loop/x", "dangling.txt", "disk/bin/true"
+            ".git/config", ".GIT/config", ".Git/hooks/pre-commit", "src/.git/config", ".gitignore", ".env", ".ENV", ".zshrc", ".ssh/id_rsa", ".vscode/tasks.json"
+            "\u{200c}.git/config", ".g\u{200d}it/config", "\u{feff}.env", "\u{2024}git/config", "\u{2024}\u{2024}/outside/secret.txt", "\u{ff0e}\u{ff0e}/outside", "\u{2025}/outside", "…/x"
+            "a\0b", "notes.txt\0.png", "\0", "a\nb", "a\u{7f}b", "a\u{85}b", "a\u{202e}txt.exe", "src//main.py", "src/", "src\\main.py", "..\\outside\\secret.txt", "..\u{2215}outside", "a\u{ff0f}b"
+            " notes.txt", "notes.txt ", ".. /outside/secret.txt", " ../outside/secret.txt", "notes.txt/..namedfork/rsrc", "notes.txt/..namedfork/data", "notes.txt/x"
+            "/dev/fd/0", "/.vol/1/2", "/.nofollow/etc/passwd", std.text.repeat("a", 256), std.text.repeat("a/", 600), std.text.repeat("../", 40)
+        ] {
+            for o in [run(root, "read_file", args([("path", path.clone())])), write(root, path, "PWNED"), edit(root, path, "SECRET", "PWNED"),
+                      apply(root, domain.FileChange { path: path.clone(), creates: true, after: "PWNED" }),
+                      apply(root, domain.FileChange { path: path.clone(), before: "SECRET outside", after: "PWNED" }),
+                      apply(root, domain.FileChange { path: path.clone(), before: "SECRET git", after: "PWNED" }),
+                      apply(root, domain.FileChange { path: path.clone(), before: "SECRET env", after: "PWNED" })] {
+                let .Failed(reason) = o else {
+                    std.test.fail_msg("${std.json.encode(path)} was allowed: ${said(o)}")
+                    continue
+                }
+                assert_reason(path, reason, base)
+            }
+            std.test.assert_eq_str(path, forbidden(base)?, untouched)
+            std.test.assert_eq_str(path, on_disk(root)?, before)
+        }
+        for path in ["..", "../outside", "away", "src/away", "git", "up", "self", "code", "loop", "disk", ".git", "/", "$base/outside", "~", "\u{2024}\u{2024}"] {
+            std.test.assert_msg(run(root, "list_files", args([("path", path.clone())])) is .Failed(_), path)
+        }
+        assert list(root, "") == "hard.txt\nnotes.txt\nsrc/\nsrc/main.py"
+    }
+}
+
+/// One short line that ends a sentence, and gives away neither a text nor where the project is.
+priv fn assert_reason(path: str, reason: str, base: str) needs { std.test.Asserts } {
+    let ok = reason.ends_with(".") && !reason.contains("\n") && !reason.contains("SECRET") && !reason.contains(base) && reason.len() < 1_200
+    std.test.assert_msg(ok, "path ${std.json.encode(path)}, reason: $reason")
+}
+
+test "a link swapped in between the question and the answer is not followed" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.test.TempDir.with_prefix("files")?
+        defer std.test.TempDir.close_quiet(move t)
+        let base = new_trap(t)?
+        let root = "$base/game"
+        let untouched = forbidden(base)?
+        put("$root/lib/secret.txt", "SECRET outside")?
+        put("$root/top.txt", "SECRET outside")?
+        let folder_edit = asked(edit(root, "lib/secret.txt", "SECRET", "PWNED"))
+        let folder_new = asked(write(root, "lib/new.txt", "PWNED"))
+        let far_new = asked(write(root, "lib2/a/new.txt", "PWNED"))
+        let file_edit = asked(edit(root, "top.txt", "SECRET", "PWNED"))
+        let file_new = asked(write(root, "fresh.txt", "PWNED"))
+
+        std.sys.Fs.remove_tree("$root/lib")?
+        std.sys.Fs.remove("$root/top.txt")?
+        std.sys.Fs.symlink("../outside", "$root/lib")?
+        std.sys.Fs.symlink("../outside", "$root/lib2")?
+        std.sys.Fs.symlink("../outside/secret.txt", "$root/top.txt")?
+        std.sys.Fs.symlink("../outside/new.txt", "$root/fresh.txt")?
+        for change in [folder_edit, folder_new, far_new, file_edit, file_new] {
+            let answer = said(apply(root, change))
+            std.test.assert_msg(answer.contains("is a link, and links are off limits"), answer)
+        }
+        assert forbidden(base)? == untouched
+        assert std.sys.Fs.read_link("$root/top.txt")? == "../outside/secret.txt"
+    }
+}
+
+/// Ordinary names, so that some calls work, and then ways out and ways into hidden files.
+const PIECES: [str; 48] = [
+    "src", "src", "main.py", "notes.txt", "notes.txt", "new.txt", "new", "Notes.TXT", "SRC", "secret.txt", "deep.txt", "game"
+    "..", "..", ".", "...", "", "~", "~root", "away", "key.txt", "hard.txt", "git", "env.txt", "up", "self", "loop", "dangling.txt", "code", "disk"
+    "outside", "more", "base"
+    ".git", ".GIT", "config", ".env", ".Env", "\u{200c}.git", ".g\u{200d}it", "\u{2024}\u{2024}", "\u{ff0e}\u{ff0e}", "\u{2025}", "a\0b", "a\nb", "..namedfork", " ..", "%2e%2e"
+]
+const JOINTS: [str; 8] = ["/", "/", "/", "/", "//", "/./", "\\", "\u{2215}"]
+
+priv fn hostile_path(mut r: std.rand.Rng, base: str) -> str {
+    if r.below(4) == 0 { return std.text.join([PIECES[r.below(12)].clone() for _ in 0..r.below(3) + 1], "/") }
+    let path = match r.below(12) {
+        0 => "/"
+        1 => "$base/"
+        2 => "$base/game/"
+        3 => "../"
+        _ => ""
+    }
+    for i in 0..r.below(6) + 1 {
+        if i > 0 { path.push(JOINTS[r.below(8)]) }
+        path.push(PIECES[r.below(48)])
+    }
+    if r.below(20) == 0 {
+        // Any character at all, at any place in the path.
+        let at = path.floor_char_boundary(r.below(path.len() + 1))
+        let c = std.text.from_utf8_lossy([r.below(256).to_u8(), r.below(256).to_u8(), r.below(256).to_u8()])
+        path = "${path[..at]}$c${path[at..]}"
+    }
+    path
+}
+
+test "random hostile calls never read or write anything outside the project folder" (seed: u64) {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.test.TempDir.with_prefix("files")?
+        defer std.test.TempDir.close_quiet(move t)
+        let base = new_trap(t)?
+        let root = "$base/game"
+        let untouched = forbidden(base)?
+        let r = std.rand.seeded(seed)
+        let texts = ["SECRET outside", "SECRET git", "SECRET env", "SECRET deep", "plain", "plain notes", "PWNED", ""]
+        let done: u64 = 0
+        let made: u64 = 0
+        for _ in 0..600 {
+            let path = hostile_path(mut r, base)
+            let label = "seed $seed, path ${std.json.encode(path)}"
+            let content = "PWNED ${r.below(3)}"
+            let before = on_disk(root)?
+            let outcome = match r.below(5) {
+                0 => run(root, "list_files", args([("path", path.clone())]))
+                1 => run(root, "read_file", args([("path", path.clone())]))
+                2 => write(root, path, content)
+                3 => edit(root, path, texts[r.below(5)], content)
+                // A change that `run` never saw, as a damaged chat file could hold.
+                _ => workspace.Outcome.Ask(domain.FileChange { path: path.clone(), creates: r.below(2) == 0, before: texts[r.below(8)].clone(), after: content.clone() })
+            }
+            std.test.assert_eq_str("$label, before apply", on_disk(root)?, before)
+            match outcome {
+                .Done(result) => {
+                    done += 1
+                    std.test.assert_msg(!result.contains("SECRET"), "$label gave away: $result")
+                }
+                .Failed(reason) => assert_reason(path, reason, base)
+                .Ask(change) => match apply(root, change) {
+                    .Done(_) => {
+                        made += 1
+                        std.test.assert_eq_str(label, std.sys.Fs.read_text("$root/${shown(path_names(change.path)?)}")?, change.after)
+                    }
+                    .Failed(reason) => assert_reason(path, reason, base)
+                    .Ask(_) => std.test.fail_msg("$label: apply asked again")
+                }
+            }
+            std.test.assert_eq_str(label, forbidden(base)?, untouched)
+            std.test.assert_msg(!on_disk(root)?.contains(".tmp"), "$label left a temporary file")
+        }
+        // Otherwise this test would prove nothing.
+        std.test.assert_msg(done > 3 && made > 3, "seed $seed: only $done reads and $made changes")
+    }
+}
+
+/// Another program that keeps trading what is at `path` for a link to something outside.
+priv fn keep_trading(path: str, link: str, stop: std.sync.Atomic<bool>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    while !stop.load(.Acquire) { std.sys.Fs.exchange(path, link)? }
+}
+
+test "a link swapped in at any moment during a call is not followed" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("files")?
+        defer std.test.TempDir.close_quiet(move t)
+        let base = new_trap(t)?
+        let root = "$base/game"
+        put("$root/lib/secret.txt", "PLAIN")?
+        put("$root/lib/twin.txt", "twin")?
+        put("$root/one.txt", "PLAIN")?
+        std.sys.Fs.symlink("../outside", "$root/lib.link")?
+        std.sys.Fs.symlink("../outside/secret.txt", "$root/one.link")?
+        let untouched = forbidden(base)?
+        let now = "twin"
+        let next = "PWNED"
+        // A trader may stop at the link, so the folder that is written to comes last.
+        for (traded, link, path) in [("one.txt", "one.link", "one.txt"), ("lib", "lib.link", "lib/secret.txt")] {
+            let reads: u64 = 0
+            let writes: u64 = 0
+            let refused: u64 = 0
+            let stop = std.sync.Atomic.new(false)
+            scope {
+                let trader = fork { keep_trading("$root/$traded", "$root/$link", stop)? }
+                for i in 0..25_000 {
+                    let text = read(root, path)
+                    std.test.assert_msg(!text.contains("SECRET"), "reading $path followed a link")
+                    if text == "PLAIN" { reads += 1 } else { refused += 1 }
+                    // Changes wait for the disk, so there are fewer of them. The file outside starts with the
+                    // same text, so a change that followed the link would be made there.
+                    if i % 32 == 0 && apply(root, domain.FileChange { path: "lib/twin.txt", before: now.clone(), after: next.clone() }) is .Done(_) {
+                        writes += 1
+                        std.mem.swap(mut now, mut next)
+                    }
+                }
+                stop.store(true, .Release)
+                assert std.tasks.Task.join(move trader) is .Ok(_)
+            }
+            std.test.assert_eq_str("outside", forbidden(base)?, untouched)
+            std.test.assert_msg(reads > 0 && writes > 0 && refused > 0, "$path: $reads reads, $writes writes, $refused refused")
+        }
+    }
+}

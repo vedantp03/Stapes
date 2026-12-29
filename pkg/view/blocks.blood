@@ -26,13 +26,15 @@ priv struct Placed {
     /// Lists this block is inside, and quotes.
     depth: u64 = 0
     quotes: u64 = 0
+    /// Digits past the first in the widest number of each list around it. They widen the margin.
+    digits: u64 = 0
     /// Space above, in points.
     gap: f32 = 12.0
 }
 
-/// One open list: the next number, or nothing for bullets.
+/// One open list: the next number, or nothing for bullets, and the first block it holds.
 @derive(Copy)
-priv struct OpenList { number: Option<u64>, tight: bool }
+priv struct OpenList { number: Option<u64>, tight: bool, from: u64 }
 
 /// Deeper lists are drawn at this depth, so text always has room.
 priv const MAX_DEPTH: u64 = 6
@@ -54,6 +56,7 @@ priv fn parse_reply(text: str) -> Vec<Placed> {
         for i in 0..batch.events.len() { collect(mut c, batch, i, mut inlines) }
     }
     flush_marker(mut c)
+    while c.lists.len() > 0 { close_list(mut c) }
     if c.out.len() > 0 { c.out[0].gap = 0.0 }
     move c.out
 }
@@ -66,7 +69,7 @@ priv fn collect(mut c: Collector, batch: md.Batch, i: u64, mut inlines: md.Inlin
             flush_marker(mut c)
             if position is .First { fit } {
                 let number: Option<u64> = if kind is .Ordered { start } { .Some(start) } else { .None }
-                c.lists.push(OpenList { number, tight: fit is .Tight })
+                c.lists.push(OpenList { number, tight: fit is .Tight, from: c.out.len() })
             }
             c.marker = .Some(next_marker(mut c, task))
             c.fresh_item = true
@@ -74,7 +77,7 @@ priv fn collect(mut c: Collector, batch: md.Batch, i: u64, mut inlines: md.Inlin
         .EndItem => flush_marker(mut c)
         .EndList { count, .. } => {
             flush_marker(mut c)
-            c.lists.truncate(c.lists.len().saturating_sub(count))
+            for _l in 0..count { close_list(mut c) }
         }
         .Heading { level, text } => {
             let rich = rich_of(text.slice(batch.text), mut inlines, .Strong, false)
@@ -112,6 +115,14 @@ priv fn collect(mut c: Collector, batch: md.Batch, i: u64, mut inlines: md.Inlin
             put(mut c, .Table { rows: move rows, cols }, 14.0)
         }
     }
+}
+
+/// Ends the innermost list, whose widest number is known now.
+priv fn close_list(mut c: Collector) {
+    let list = c.lists.pop() catch { std.NotFound => return }
+    let .Some(next) = list.number else { return }
+    let extra = "${next.saturating_sub(1)}".len() - 1
+    for i in list.from..c.out.len() { c.out[i].digits += extra }
 }
 
 priv fn next_marker(mut c: Collector, task: md.TaskState) -> str {
@@ -171,6 +182,7 @@ priv struct Writer {
     base: Face
     bold: u64 = 0
     slant: u64 = 0
+    struck: u64 = 0
     /// Open links: where the label starts, and the address.
     links: Vec<(u64, str)> = []
 }
@@ -184,22 +196,23 @@ priv fn rich_of(src: [u8], mut inlines: md.Inlines, base: Face, cell: bool) -> R
 
 priv fn take_inline(mut w: Writer, ev: md.Inline) {
     let face = if w.bold > 0 { Face.Strong } else if w.slant > 0 && w.base is .Body { Face.Emphasis } else { w.base }
+    let struck = w.struck > 0
     match ev {
-        .Text { text } => add(mut w.rich, text, face)
-        .Html { text } => add(mut w.rich, text, face)
-        .Autolink { text, .. } => add(mut w.rich, text, face)
-        .Code { text } => add(mut w.rich, text, .Code)
-        .Open { tag } => match tag { .Strong => w.bold += 1, .Em => w.slant += 1, .Del => () }
+        .Text { text } => add(mut w.rich, text, face, struck)
+        .Html { text } => add(mut w.rich, text, face, struck)
+        .Autolink { text, .. } => add(mut w.rich, text, face, struck)
+        .Code { text } => add(mut w.rich, text, .Code, struck)
+        .Open { tag } => match tag { .Strong => w.bold += 1, .Em => w.slant += 1, .Del => w.struck += 1 }
         .Close { tag } => match tag {
             .Strong => w.bold = w.bold.saturating_sub(1)
             .Em => w.slant = w.slant.saturating_sub(1)
-            .Del => ()
+            .Del => w.struck = w.struck.saturating_sub(1)
         }
         .Link { dest, .. } => open_link(mut w, dest)
         .Image { dest, .. } => open_link(mut w, dest)
         .EndLink => close_link(mut w)
         .EndImage => close_link(mut w)
-        .Break { .. } => add(mut w.rich, "\n", face)
+        .Break { .. } => add(mut w.rich, "\n", face, struck)
     }
 }
 
@@ -211,17 +224,18 @@ priv fn open_link(mut w: Writer, dest: [u8]) {
 priv fn close_link(mut w: Writer) {
     let link = w.links.pop() catch { std.NotFound => return }
     let label = w.rich.text[link.0..w.rich.text.len()].clone()
-    if label.is_empty() { add(mut w.rich, link.1, .Faint) } else if label != link.1 && !link.1.is_empty() { add(mut w.rich, " (${link.1})", .Faint) }
+    let struck = w.struck > 0
+    if label.is_empty() { add(mut w.rich, link.1, .Faint, struck) } else if label != link.1 && !link.1.is_empty() { add(mut w.rich, " (${link.1})", .Faint, struck) }
 }
 
-/// Appends text in one face, joining it to the span before when the face is the same.
-priv fn add(mut r: Rich, bytes: [u8], face: Face) {
+/// Appends text in one face, joining it to the span before when that looks the same.
+priv fn add(mut r: Rich, bytes: [u8], face: Face, struck: bool) {
     let from = r.text.len()
     push_clean(mut r.text, std.text.from_utf8_lossy(bytes))
     let to = r.text.len()
     if to == from { return }
     let n = r.spans.len()
-    if n > 0 && r.spans[n - 1].face == face { r.spans[n - 1].to = to } else { r.spans.push(Span { from, to, face }) }
+    if n > 0 && r.spans[n - 1].face == face && r.spans[n - 1].struck == struck { r.spans[n - 1].to = to } else { r.spans.push(Span { from, to, face, struck }) }
 }
 
 /// Copies text, turning line separators into line breaks and other control characters into spaces.
@@ -261,11 +275,18 @@ priv fn code_shown(text: str) -> str {
     out[0..end].clone()
 }
 
-/// Text on one line, for titles and names.
+/// Marks that turn the direction of the text after them. In a name they can hide its real ending.
+priv const DIRECTION_MARKS: [str; 12] = [
+    "\u{061C}", "\u{200E}", "\u{200F}", "\u{202A}", "\u{202B}", "\u{202C}", "\u{202D}", "\u{202E}", "\u{2066}", "\u{2067}", "\u{2068}", "\u{2069}"
+]
+
+/// Text on one line, for titles, names and notices.
 priv fn one_line(text: str) -> str {
     let out = ""
     push_clean(mut out, text)
-    std.text.trim(out.replace("\n", " "))
+    let flat = out.replace("\n", " ")
+    for mark in DIRECTION_MARKS { if std.text.contains(flat, mark) { flat = flat.replace(mark, "") } }
+    std.text.trim(flat)
 }
 
 priv fn first_word(text: str) -> str {

@@ -1,0 +1,70 @@
+/// Tool requests that a small model wrote in slightly the wrong form. The engine passes those on as
+/// text, so without this the user would see raw JSON and nothing would happen.
+namespace wire
+
+priv const OPENERS: [str; 2] = ["<tool_call>", "<tools>"]
+priv const CLOSERS: [str; 2] = ["</tool_call>", "</tools>"]
+/// What the model hears about a request that can't be read.
+priv const UNREADABLE_CALL: str = "That tool call could not be read, so nothing was done. Send it again as one valid JSON object with \"name\" and \"arguments\", and escape quotes and line breaks inside the text."
+
+/// A reply with the tool requests taken out of its text.
+pub struct Rescued {
+    /// What the model said before the first request.
+    pub text: str
+    /// Requests that can be carried out are `Pending`. The others are `Failed`, with the name "".
+    pub calls: Vec<domain.ToolCall>
+}
+
+/// The requests in a finished reply's text, or `.None` when it holds none. `taken` is how many calls the
+/// message has already, so that the new ones get names of their own.
+pub fn calls_in_text(text: str, taken: u64) -> Option<wire.Rescued> {
+    let calls: Vec<domain.ToolCall> = []
+    let trimmed = text.trim()
+    if trimmed.starts_with("{") && read_call(trimmed, taken) is .Some(only) {
+        calls.push(only)
+        return .Some(wire.Rescued { text: "", calls })
+    }
+    let .Some((from, body)) = next_request(text, 0) else { return .None }
+    let start = body
+    loop {
+        let end = text.len()
+        for mark in CLOSERS { if (try text.find_from(mark, start)) is .Ok(i) { end = std.num.min(end, i) } }
+        let next = next_request(text, start)
+        if next is .Some((i, _)) { end = std.num.min(end, i) }
+        let n = taken + calls.len()
+        calls.push(read_call(text[start..end].trim(), n) ?? domain.ToolCall { id: "rescued_$n", name: "", arguments: "{}", state: .Failed, result: UNREADABLE_CALL })
+        let .Some((_, more)) = next else { break }
+        start = more
+    }
+    .Some(wire.Rescued { text: text[..from].trim().clone(), calls })
+}
+
+/// The next opening mark with an object after it: where the mark starts, and where the object does.
+/// A mark in ordinary text, such as an answer about XML, has no object after it.
+priv fn next_request(text: str, at: u64) -> Option<(u64, u64)> {
+    let best: Option<(u64, u64)> = .None
+    for mark in OPENERS {
+        let from = at
+        while (try text.find_from(mark, from)) is .Ok(i) {
+            let after = i + mark.len()
+            let rest = text[after..].trim_start()
+            if rest.starts_with("{") {
+                if best is .None || (best is .Some((b, _)) && i < b) { best = .Some((i, text.len() - rest.len())) }
+                break
+            }
+            from = after
+        }
+    }
+    best
+}
+
+priv fn read_call(text: str, n: u64) -> Option<domain.ToolCall> {
+    let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .None }
+    let .Some(name) = (v.get_view("name") ?? return .None).as_str() else { return .None }
+    if name.is_empty() { return .None }
+    // Llama models say "parameters".
+    let key = if v.get_view("arguments") is .Some(_) { "arguments" } else { "parameters" }
+    let .Some(args) = v.get_view(key) else { return .None }
+    if !args.is_object() { return .None }
+    .Some(domain.ToolCall { id: "rescued_$n", name, arguments: args.encode() })
+}

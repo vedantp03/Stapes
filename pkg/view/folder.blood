@@ -1,0 +1,66 @@
+/// The project folder of a chat: the choice before it begins, and the bar above it after.
+namespace view
+
+/// The bar with the line under it.
+priv const FOLDER_BAR: f32 = 35.0
+
+/// The last part of a path.
+priv fn folder_name(path: str) -> str {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' { end -= 1 }
+    let from = end
+    while from > 0 && path.byte(from - 1) != '/' { from -= 1 }
+    if from == end { path.clone() } else { path[from..end].clone() }
+}
+
+/// A folder's name and path, each on one line, and the whole path for a screen reader.
+priv struct FolderWords { name: Rich, path: Rich, spoken: str }
+
+/// Shortens the name and the path to fit `width` together.
+priv fn folder_words(mut v: ui.View<view.Msg>, path: str, width: f32) -> FolderWords {
+    let w = measure_widths(mut v)
+    learn(mut w, mut v, path)
+    let name = shorten(w, reveal_name(w, folder_name(path), .Strong).rich, UI_PT, width * 0.45)
+    let rest = width - room_of(w, name, UI_PT, 0, name.text.len())
+    let whole = reveal_name(w, path, .Faint).rich
+    FolderWords { name: move name, path: shorten(w, whole, SMALL_PT, rest), spoken: move whole.text }
+}
+
+priv fn draw_folder_words(mut v: ui.View<view.Msg>, words: FolderWords) {
+    let name = faces(mut v, UI_PT, c_text())
+    let path = faces(mut v, SMALL_PT, c_faint())
+    v.row("name", ui.Box { w: .Hug, h: .Fixed(20.0) }) { mut v => rich_line(mut v, 0, words.name.text, whole_line(words.name), 20.0, name, false) }
+    v.row("path", ui.Box { w: .Hug, h: .Fixed(20.0) }) { mut v => rich_line(mut v, 0, words.path.text, whole_line(words.path), 20.0, path, false) }
+}
+
+priv fn draw_folder_bar(mut v: ui.View<view.Msg>, path: str, width: f32) {
+    let words = folder_words(mut v, path, width - 2.0 * 18.0 - 50.0)
+    v.row("folder", ui.Box { h: .Fixed(FOLDER_BAR - 1.0), gap: 9.0, align: .Center, pad: ui.Insets.xy(18.0, 0.0) }) { mut v =>
+        v.describe(0, "The model works in ${words.spoken}")
+        icon(mut v, "icon", "folder", 13.0, c_rose())
+        draw_folder_words(mut v, words)
+    }
+    hairline(mut v, "under")
+}
+
+/// Under the greeting: lets the user give the new chat a folder, or shows the one it will have.
+priv fn draw_folder_choice(mut v: ui.View<view.Msg>, l: Look, path: str, width: f32) {
+    v.spacer("gap2", .Fixed(1.0), .Fixed(9.0))
+    if path.is_empty() {
+        button(mut v, "folder", "folder", "Work in a folder", .Outline, 32.0, true, .ChooseFolder)
+        return
+    }
+    let words = folder_words(mut v, path, std.num.min<f32>(width - 2.0 * 28.0, 560.0) - 74.0)
+    let style = v.style(ui.Style { bg: .Some(c_panel()), border: .Some(c_line()), border_w: 1.0, radius: 9.0 })
+    v.row("chosen", ui.Box { w: .Hug, h: .Fixed(38.0), gap: 9.0, align: .Center, style, pad: ui.Insets.xy(13.0, 0.0) }) { mut v =>
+        v.describe(0, "The model will work in ${words.spoken}")
+        icon(mut v, "icon", "folder", 14.0, c_rose())
+        draw_folder_words(mut v, words)
+    }
+    v.text_box("rules", "The model can read the files in it. You approve every change.", .Hug, .Hug, l.muted)
+    v.spacer("gap3", .Fixed(1.0), .Fixed(3.0))
+    v.row("buttons", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
+        button(mut v, "folder", "", "Change folder", .Outline, 32.0, true, .ChooseFolder)
+        button(mut v, "remove", "", "Remove", .Quiet, 32.0, true, .ClearFolder)
+    }
+}

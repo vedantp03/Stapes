@@ -1,0 +1,510 @@
+/// What the model does in the project folder: a line for each thing it asked for, and a card for a
+/// change that waits for the user.
+namespace view
+
+priv const CALL_H: f32 = 28.0
+priv const REASON_H: f32 = 18.0
+/// Space inside the card, and between its parts.
+priv const CARD_PAD: f32 = 16.0
+priv const CARD_GAP: f32 = 12.0
+priv const CARD_FOOT: f32 = 32.0
+priv const CARD_PATH: f32 = 34.0
+/// The column of signs left of the text.
+priv const SIGN_W: f32 = 26.0
+priv const DIFF_PAD: f32 = 6.0
+priv const NOTE_LINE: f32 = 20.0
+priv const CODED_NAME: str = "The name has characters that don't show or could mislead. They are written as codes, such as U+202E."
+priv const CODED_TEXT: str = "Some characters in the text don't show or could mislead. They are written as codes, such as U+202E."
+/// How the result of a call starts when the user didn't allow it. Saved chats have it too, so it can't change.
+pub const SAID_NO: str = "Not done: the user said no to this change."
+
+@derive(Copy, Eq, Show)
+priv enum RowKind {
+    Same
+    Gone
+    New
+    /// `from` lines that don't change are left out here.
+    Skipped
+    /// The line above ends without a line break.
+    Unended
+}
+
+/// One row of a drawn comparison: bytes `from..to` of the file, or of `odd[odd]` when the line can't
+/// be drawn as it is. Long lines take several rows, and only the first has a sign.
+@derive(Copy, Eq, Show)
+priv struct DiffRow { kind: RowKind, first: bool = true, odd: Option<u64> = .None, from: u64 = 0, to: u64 = 0 }
+
+/// A comparison laid out for one width.
+@derive(Eq, Show)
+priv struct DiffView {
+    rows: Vec<DiffRow> = []
+    odd: Vec<Rich> = []
+    added: u64 = 0
+    removed: u64 = 0
+    /// What the user should know before looking at the lines.
+    notes: Vec<Note> = []
+}
+
+@derive(Eq, Show)
+priv struct Note { text: str, lines: Vec<Line> }
+
+/// The height of the notes with the space under them.
+priv fn notes_height(s: DiffView) -> f32 {
+    if s.notes.len() == 0 { return 0.0 }
+    let h = CARD_GAP
+    for n in s.notes { h += height_of(n.lines, NOTE_LINE) }
+    h
+}
+
+priv fn diff_height(s: DiffView) -> f32 {
+    let h = notes_height(s)
+    if s.rows.len() > 0 { h += s.rows.len().to_f32() * CODE_LINE + 2.0 * DIFF_PAD }
+    h
+}
+
+/// Whether two stretches of text differ in nothing but spaces, tabs and line ends.
+priv fn same_but_spaces(a: str, a_from: u64, a_to: u64, b: str, b_from: u64, b_to: u64) -> bool {
+    let (i, j) = (a_from, b_from)
+    loop {
+        while i < a_to && is_blank_byte(a.byte(i)) { i += 1 }
+        while j < b_to && is_blank_byte(b.byte(j)) { j += 1 }
+        if i == a_to || j == b_to { return i == a_to && j == b_to }
+        if a.byte(i) != b.byte(j) { return false }
+        i += 1
+        j += 1
+    }
+}
+
+priv fn is_blank_byte(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' }
+
+/// Where the spaces, tabs and line end at the end of bytes `from..to` begin.
+priv fn before_blanks(text: str, from: u64, to: u64) -> u64 {
+    let end = to
+    while end > from && is_blank_byte(text.byte(end - 1)) { end -= 1 }
+    end
+}
+
+/// Lays out what `change` does to its file, for rows of `width` points. `lead` is a note to put before
+/// the others, or "".
+priv fn lay_diff(mut w: Widths, mut v: ui.View<view.Msg>, change: domain.FileChange, lead: str, width: f32) -> DiffView {
+    let before: view str = change.before
+    let after: view str = change.after
+    let d = compare(before, after)
+    let out = DiffView { added: d.added, removed: d.removed }
+    let room = width - SIGN_W - 10.0
+    learn(mut w, mut v, "\u{00B7}\u{2192}")
+    if d.head > 0 { out.rows.push(DiffRow { kind: .Skipped, from: count_lines(after, 0, d.head) }) }
+    let n = d.lines.len()
+    let spaces_only = d.added + d.removed > 0
+    let coded = false
+    let i: u64 = 0
+    while i < n {
+        let end = i
+        if d.lines[i].side is .Same {
+            while end < n && d.lines[end].side is .Same { end += 1 }
+            let (top, foot): (u64, u64) = (if i == 0 { 0 } else { CONTEXT }, if end == n { 0 } else { CONTEXT })
+            // One line left out would take as much room as the line itself.
+            let fold = i > 0 && end < n && end - i > top + foot + 1
+            for k in i..end {
+                if fold && k >= i + top && k < end - foot {
+                    if k == i + top { out.rows.push(DiffRow { kind: .Skipped, from: end - i - top - foot }) }
+                    continue
+                }
+                if lay_line(mut w, mut v, after, d.lines[k], false, room, mut out) { coded = true }
+            }
+        } else {
+            while end < n && !(d.lines[end].side is .Same) { end += 1 }
+            let new = i
+            while new < end && d.lines[new].side is .Gone { new += 1 }
+            let marks = same_but_spaces(before, d.lines[i].from, if new > i && d.lines[i].side is .Gone { d.lines[new - 1].to } else { d.lines[i].from }, after, if new < end { d.lines[new].from } else { 0 }, if new < end { d.lines[end - 1].to } else { 0 })
+            if !marks { spaces_only = false }
+            for k in i..end {
+                if lay_line(mut w, mut v, if k < new { before } else { after }, d.lines[k], marks, room, mut out) { coded = true }
+            }
+        }
+        i = end
+    }
+    if d.tail < after.len() { out.rows.push(DiffRow { kind: .Skipped, from: count_lines(after, d.tail, after.len()) }) }
+
+    if !lead.is_empty() { note(mut out, w, lead, width) }
+    if before == after && !change.creates { note(mut out, w, "Nothing in the file changes.", width) }
+    if after.is_empty() && change.creates { note(mut out, w, "The new file is empty.", width) }
+    if after.is_empty() && !before.is_empty() { note(mut out, w, "This empties the file. Everything in it goes.", width) }
+    if spaces_only && !after.is_empty() && !before.is_empty() {
+        let last_break = before == "$after\n" || after == "$before\n"
+        note(mut out, w, if last_break { "Only the line break at the end of the file changes." } else { "Only spaces, tabs or line breaks change. Dots and arrows show them." }, width)
+    }
+    if coded { note(mut out, w, CODED_TEXT, width) }
+    out
+}
+
+priv fn note(mut s: DiffView, w: Widths, text: str, width: f32) {
+    s.notes.push(Note { text: text.clone(), lines: wrap(w, text, [], UI_PT, width - 24.0) })
+}
+
+/// Adds the rows of one line of `text`. True when some of its characters are shown as codes.
+priv fn lay_line(mut w: Widths, mut v: ui.View<view.Msg>, text: str, l: DiffLine, marks: bool, room: f32, mut out: DiffView) -> bool {
+    let kind: RowKind = match l.side { .Same => .Same, .Gone => .Gone, .New => .New }
+    let ended = l.to > l.from && text.byte(l.to - 1) == '\n'
+    let end = if ended { l.to - 1 } else { l.to }
+    let changed = !(l.side is .Same)
+    let step = w.mono * scale_of(CODE_PT)
+    let coded = false
+    if is_plain(text, l.from, end, changed) && !marks {
+        if (end - l.from).to_f32() * step <= room { out.rows.push(DiffRow { kind, from: l.from, to: end }) } else {
+            let line: view str = text[l.from..end]
+            for part in wrap(w, line, [Span { from: 0, to: line.len(), face: .Mono }], CODE_PT, room) {
+                out.rows.push(DiffRow { kind, first: part.from == 0, from: l.from + part.from, to: l.from + part.to })
+            }
+        }
+    } else {
+        let line: view str = text[l.from..end]
+        learn(mut w, mut v, line)
+        let r = reveal_line(w, line, if marks { 0 } else if changed { before_blanks(line, 0, line.len()) } else { line.len() }, changed)
+        coded = r.coded
+        for part in wrap(w, r.rich.text, r.rich.spans, CODE_PT, room) {
+            out.rows.push(DiffRow { kind, first: part.from == 0, odd: .Some(out.odd.len()), from: part.from, to: part.to })
+        }
+        out.odd.push(move r.rich)
+    }
+    if !ended { out.rows.push(DiffRow { kind: .Unended }) }
+    coded
+}
+
+/// Whether bytes `from..to` can be drawn as they are. On a line that changes, a space at its end can't.
+priv fn is_plain(text: str, from: u64, to: u64, changed: bool) -> bool {
+    if changed && to > from && text.byte(to - 1) == ' ' { return false }
+    for i in from..to {
+        let b = text.byte(i)
+        if b < 0x20 || b >= 0x7F { return false }
+    }
+    true
+}
+
+/// How far along a call is, as far as the user needs to know.
+@derive(Copy, Eq, Show)
+priv enum Phase { Queued, Running, Asking, Done, Refused, Failed }
+
+/// `active` is true for the call that the running reply is busy with, and `live` for that reply's own calls.
+priv fn phase_of(c: domain.ToolCall, live: bool, active: bool) -> Phase {
+    match c.state {
+        .Done => .Done
+        .Failed => .Failed
+        .Refused => .Refused
+        // Only the reply that is running can still do anything. Saved chats have no buttons that do nothing.
+        .Asking => if live && active { .Asking } else { .Refused }
+        .Pending => if !live { .Refused } else if active { .Running } else { .Queued }
+    }
+}
+
+/// The first call that isn't settled.
+priv fn active_call(m: domain.ChatMessage) -> Option<u64> {
+    for i in 0..m.calls.len() { if m.calls[i].state == .Pending || m.calls[i].state == .Asking { return .Some(i) } }
+    .None
+}
+
+@derive(std.Json)
+priv struct PathArgument { path: Option<str> = .None }
+
+/// The path a call is about, as the model wrote it, or "".
+priv fn path_of(c: domain.ToolCall) -> str {
+    if c.change is .Some(change) { return change.path.clone() }
+    let sent = std.json.decode<PathArgument>(c.arguments) catch { std.json.Bad { .. } => return "" }
+    let path = sent.path ?? ""
+    if path == "." { "" } else { path }
+}
+
+/// What to say about a call: the words before the path, or in its place when it has none.
+priv fn call_words(c: domain.ToolCall, phase: Phase, has_path: bool) -> str {
+    // The model wrote something that isn't a request for a tool.
+    if c.name.is_empty() { return "The model sent a request that couldn't be read" }
+    let creates = if c.change is .Some(change) { change.creates } else { false }
+    let (plain, doing, done) = match c.name {
+        "read_file" => ("read", "Reading", "Read")
+        "list_files" => if has_path { ("list the files in", "Listing the files in", "Listed the files in") } else { ("list the files", "Listing the files", "Listed the files") }
+        "write_file" | "edit_file" if creates => ("create", "Creating", "Created")
+        "write_file" | "edit_file" if c.change is .Some(_) => ("change", "Changing", "Edited")
+        // Whether the file exists isn't known yet.
+        "write_file" => ("write", "Preparing to write", "No change needed in")
+        "edit_file" => ("change", "Preparing a change to", "No change needed in")
+        _ => ("use the tool", "Using the tool", "Used the tool")
+    }
+    match phase {
+        .Queued => "Next: $plain"
+        .Running | .Asking => doing.clone()
+        .Done => done.clone()
+        .Refused => "Did not $plain"
+        .Failed => "Couldn't $plain"
+    }
+}
+
+priv fn call_icon(c: domain.ToolCall, phase: Phase) -> str {
+    if phase == .Failed { return "exclamationmark.triangle" }
+    if phase == .Refused { return "nosign" }
+    match c.name { "read_file" => "doc.text", "list_files" => "folder", "write_file" | "edit_file" => "pencil", _ => "wrench" }
+}
+
+/// Why nothing came of a call, or "".
+priv fn call_reason(c: domain.ToolCall, phase: Phase) -> str {
+    if c.name.is_empty() { return "" }
+    match phase {
+        .Failed => std.text.trim(c.result.replace("\n", " "))
+        .Refused => if c.result.starts_with(SAID_NO) { "You didn't allow it." } else { "The reply ended first." }
+        _ => ""
+    }
+}
+
+/// A call on one line, with what went wrong under it.
+@derive(Eq, Show)
+priv struct CallLine {
+    at: view.CallSpot
+    icon: str
+    words: Rich
+    spoken: str
+    running: bool
+    queued: bool
+    /// Lines that came and went, for a change that was made.
+    counts: Option<(u64, u64)>
+    /// Whether the change under it is shown, if it has one.
+    open: Option<bool>
+    reason: Rich
+    reason_lines: Vec<Line>
+}
+
+/// A change that waits for the user.
+@derive(Eq, Show)
+priv struct Card {
+    at: view.CallSpot
+    creates: bool
+    head: Rich
+    head_lines: Vec<Line>
+    /// The path on one line, shortened, for above the buttons of a card that is taller than the screen.
+    path: Option<Rich>
+    diff: DiffView
+}
+
+/// Lays out what a message asked to do.
+priv fn lay_calls(mut w: Widths, mut v: ui.View<view.Msg>, m: domain.ChatMessage, gap: f32, set: Setting, mut st: Stack) {
+    let live = set.live == .Some(st.message)
+    let active = active_call(m)
+    let above = gap
+    for i in 0..m.calls.len() {
+        let c = m.calls[i]
+        let at = view.CallSpot { spot: view.Spot { chat: set.chat, message: st.message }, call: i }
+        let phase = phase_of(c, live, active == .Some(i))
+        if phase == .Asking && c.change is .Some(change) {
+            lay_card(mut w, mut v, at, change, std.num.max<f32>(above, 8.0), set, mut st)
+            above = 10.0
+        } else {
+            lay_call(mut w, mut v, at, c, phase, above, set, mut st)
+            above = 0.0
+        }
+    }
+}
+
+priv fn lay_card(mut w: Widths, mut v: ui.View<view.Msg>, at: view.CallSpot, change: domain.FileChange, gap: f32, set: Setting, mut st: Stack) {
+    let inner = set.width - 2.0 * CARD_PAD
+    learn(mut w, mut v, change.path)
+    let name = reveal_name(w, change.path, .Code)
+    let head = Rich {}
+    append(mut head, if change.creates { "Create " } else { "Change " }, .Strong)
+    let shift = head.text.len()
+    head.text.push(name.rich.text)
+    for s in name.rich.spans { head.spans.push(Span { from: s.from + shift, to: s.to + shift, ..s }) }
+    append(mut head, "?", .Strong)
+    let head_lines = wrap(w, head.text, head.spans, BASE_PT, inner - 28.0)
+    let s = lay_diff(mut w, mut v, change, if name.coded { CODED_NAME } else { "" }, inner)
+    let h = 2.0 * CARD_PAD + height_of(head_lines, BODY_LINE) + CARD_GAP + diff_height(s) + CARD_GAP + CARD_FOOT
+    let path: Option<Rich> = .None
+    if h > set.height {
+        path = .Some(shorten(w, reveal_name(w, change.path, .Mono).rich, UI_PT, inner - 160.0))
+        h += CARD_PATH + notes_height(s)
+    }
+    push_row(mut st, gap, h, .Ask { card: Card { at, creates: change.creates, head: move head, head_lines: move head_lines, path: move path, diff: move s } })
+}
+
+priv fn lay_call(mut w: Widths, mut v: ui.View<view.Msg>, at: view.CallSpot, c: domain.ToolCall, phase: Phase, gap: f32, set: Setting, mut st: Stack) {
+    let known = c.name is "read_file" | "list_files" | "write_file" | "edit_file"
+    let object = if known { path_of(c) } else { c.name.clone() }
+    let said = call_words(c, phase, !object.is_empty())
+    if object.is_empty() && known && c.name != "list_files" { said.push(" a file") }
+    let words = Rich {}
+    append(mut words, if object.is_empty() { said } else { "$said " }, .Body)
+    learn(mut w, mut v, object)
+    // Beside the words there are the icon, the counts and the arrow.
+    let room = set.width - 130.0 - room_of(w, words, UI_PT, 0, words.text.len())
+    let full = reveal_name(w, object, .Mono).rich
+    let name = shorten(w, full, UI_PT, room)
+    let shift = words.text.len()
+    words.text.push(name.text)
+    for s in name.spans { words.spans.push(Span { from: s.from + shift, to: s.to + shift, ..s }) }
+
+    let why = call_reason(c, phase)
+    learn(mut w, mut v, why)
+    let reason = reveal_name(w, why, .Faint).rich
+    let reason_lines: Vec<Line> = if why.is_empty() { [] } else { wrap(w, reason.text, reason.spans, SMALL_PT, set.width - 40.0) }
+    let settled = phase == .Done || phase == .Refused || phase == .Failed
+    let open: Option<bool> = if settled && c.change is .Some(_) { .Some(set.open_call == .Some(at)) } else { .None }
+    let shown: Option<DiffView> = .None
+    let counts: Option<(u64, u64)> = .None
+    if settled && c.change is .Some(change) {
+        if open == .Some(true) {
+            let s = lay_diff(mut w, mut v, change, if name != full { full.text } else { "" }, set.width)
+            if phase == .Done { counts = .Some((s.added, s.removed)) }
+            shown = .Some(move s)
+        } else if phase == .Done {
+            let d = compare(change.before, change.after)
+            counts = .Some((d.added, d.removed))
+        }
+    }
+    let spoken = if object.is_empty() { said.clone() } else { "$said ${full.text}" }
+    let h = CALL_H + height_of(reason_lines, REASON_H) + (if reason_lines.is_empty() { 0.0 } else { 4.0 })
+    push_row(mut st, gap, h, .Call { line: CallLine {
+        at, icon: call_icon(c, phase), words: move words, spoken: move spoken, running: phase == .Running || phase == .Asking, queued: phase == .Queued
+        counts, open, reason: move reason, reason_lines: move reason_lines
+    } })
+    if shown is .Some(s) {
+        let tall = diff_height(s)
+        push_row(mut st, 4.0, tall + 8.0, .Diff { at, diff: s.clone() })
+    }
+}
+
+priv fn draw_call(mut v: ui.View<view.Msg>, l: CallLine, width: f32, seen: Seen, here: view.Scroll) {
+    let words = faces(mut v, UI_PT, if l.queued { c_faint() } else { c_muted() })
+    let small = faces(mut v, SMALL_PT, c_faint())
+    v.col("call", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        let look = if l.open is .Some(_) { button_look(v.scope_id().child("line"), .Quiet, true, 7.0) } else { ui.Style {} }
+        let style = v.style(look)
+        v.row("line", ui.Box { w: .Hug, h: .Fixed(CALL_H), gap: 8.0, align: .Center, style, pad: ui.Insets.xy(7.0, 0.0) }) { mut v =>
+            if l.open is .Some(_) { v.on_click(.ToggleCall { at: l.at, scroll: here }) }
+            let count = if l.counts is .Some((added, removed)) { ", $added ${if added == 1 { "line" } else { "lines" }} added, $removed removed" } else { "" }
+            v.describe(0, "${l.spoken}$count")
+            v.row("icon", ui.Box { w: .Fixed(18.0), h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                if l.running { ui.kit.spinner(mut v, "spinner", 13.0, c_rose()) } else { icon(mut v, "symbol", l.icon, 12.0, c_faint()) }
+            }
+            v.row("words", ui.Box { w: .Hug, h: .Fill, align: .Center }) { mut v => rich_line(mut v, 0, l.words.text, whole_line(l.words), 20.0, words, false) }
+            if l.counts is .Some((added, removed)) { draw_counts(mut v, added, removed) }
+            if l.open is .Some(on) { icon(mut v, "more", if on { "chevron.up" } else { "chevron.down" }, 9.0, c_faint()) }
+        }
+        v.col("why", ui.Box { w: .Fixed(width), pad: ui.Insets { left: 33.0, top: 0.0, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+            rich_lines(mut v, "text", l.reason.text, l.reason_lines, REASON_H, small, false, Seen { y: seen.y + CALL_H, height: seen.height })
+        }
+    }
+}
+
+/// All of `r` as one line.
+priv fn whole_line(r: Rich) -> Line { Line { segs: r.spans.clone(), to: r.text.len() } }
+
+/// "+3 -1", with the parts that are zero left out.
+priv fn draw_counts(mut v: ui.View<view.Msg>, added: u64, removed: u64) {
+    let font = ui.Font { tabular_digits: true, ..ui.Font.sized(SMALL_PT, ui.FACE_MEDIUM) }
+    let green = v.style(ui.Style { font, color: .Some(c_ready()) })
+    let red = v.style(ui.Style { font, color: .Some(c_rose()) })
+    if added > 0 { v.text_box("added", "+$added", .Hug, .Hug, green) }
+    if removed > 0 { v.text_box("removed", "-$removed", .Hug, .Hug, red) }
+}
+
+/// The notes and the lines of a comparison. `change` holds the text that the rows point into.
+priv fn draw_diff(mut v: ui.View<view.Msg>, s: DiffView, change: domain.FileChange, seen: Seen) {
+    v.col("diff", ui.Box { w: .Fill, h: .Fixed(diff_height(s)) }) { mut v =>
+        draw_notes(mut v, s)
+        if s.rows.len() > 0 { draw_rows(mut v, s, change, Seen { y: seen.y + notes_height(s) + DIFF_PAD, height: seen.height }) }
+    }
+}
+
+priv fn draw_notes(mut v: ui.View<view.Msg>, s: DiffView) {
+    if s.notes.len() == 0 { return }
+    let plain = type_style(mut v, UI_PT, ui.FACE_REGULAR, c_text())
+    v.col("notes", ui.Box { w: .Fill, h: .Fixed(notes_height(s)) }) { mut v =>
+        for i in 0..s.notes.len() {
+            let n = s.notes[i]
+            v.row_ix(i, ui.Box { h: .Fixed(height_of(n.lines, NOTE_LINE)), gap: 8.0 }) { mut v =>
+                v.row("mark", ui.Box { w: .Fixed(16.0), h: .Fixed(NOTE_LINE), align: .Center }) { mut v => icon(mut v, "icon", "info.circle", 12.0, c_busy()) }
+                paragraph(mut v, "text", n.text, n.lines, NOTE_LINE, plain)
+            }
+        }
+    }
+}
+
+/// The styles of a comparison.
+priv struct DiffLook { text: Faces, sign_new: ui.StyleId, sign_gone: ui.StyleId, faint: ui.StyleId, new: ui.StyleId, gone: ui.StyleId, skipped: ui.StyleId, clip: ui.StyleId }
+
+/// Draws only the rows on screen, in a box tall enough for all of them.
+priv fn draw_rows(mut v: ui.View<view.Msg>, s: DiffView, change: domain.FileChange, seen: Seen) {
+    let look = DiffLook {
+        text: faces(mut v, CODE_PT, ink(0xDAD7DB))
+        sign_new: type_style(mut v, CODE_PT, ui.FACE_MONO, c_ready()), sign_gone: type_style(mut v, CODE_PT, ui.FACE_MONO, c_rose())
+        faint: type_style(mut v, SMALL_PT, ui.FACE_REGULAR, c_faint())
+        new: v.style(ui.Style { bg: .Some(ink(0x16281D)) }), gone: v.style(ui.Style { bg: .Some(ink(0x33191D)) })
+        skipped: v.style(ui.Style { bg: .Some(c_panel()) }), clip: v.style(ui.Style { clip_children: true })
+    }
+    let n = s.rows.len()
+    let from = std.num.min<u64>(((0.0 - seen.y) / CODE_LINE - 1.0).to_u64(), n)
+    let to = std.num.min<u64>(((seen.height - seen.y) / CODE_LINE + 2.0).to_u64(), n)
+    let box = v.style(ui.Style { bg: .Some(c_well()), border: .Some(c_line()), border_w: 1.0, radius: 8.0, clip_children: true })
+    v.col("rows", ui.Box { w: .Fill, h: .Fixed(n.to_f32() * CODE_LINE + 2.0 * DIFF_PAD), style: box, pad: ui.Insets.xy(1.0, DIFF_PAD) }) { mut v =>
+        if from > 0 { v.spacer("above", .Fill, .Fixed(from.to_f32() * CODE_LINE)) }
+        for i in from..to { draw_diff_row(mut v, i, s, change, look) }
+    }
+}
+
+priv fn draw_diff_row(mut v: ui.View<view.Msg>, i: u64, s: DiffView, change: domain.FileChange, look: DiffLook) {
+    let r = s.rows[i]
+    let (sign, ink, style) = match r.kind {
+        .New => ("+", look.sign_new, look.new)
+        .Gone => ("-", look.sign_gone, look.gone)
+        .Skipped => ("", look.faint, look.skipped)
+        .Same | .Unended => ("", look.faint, ui.StyleId.none())
+    }
+    v.row_ix(i, ui.Box { h: .Fixed(CODE_LINE), align: .Center, style }) { mut v =>
+        v.row("sign", ui.Box { w: .Fixed(SIGN_W), h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            if !r.first { v.text_box("wrapped", "\u{21B3}", .Hug, .Hug, look.faint) } else if !sign.is_empty() { v.text_box("mark", sign, .Hug, .Hug, ink) }
+        }
+        // Nothing may be drawn outside its own row, over the sign or over another line.
+        v.row("text", ui.Box { w: .Fill, h: .Fill, align: .Center, style: look.clip }) { mut v =>
+            match r.kind {
+                .Skipped => v.text_box("skipped", if r.from == 1 { "1 line that doesn't change" } else { "${r.from} lines that don't change" }, .Hug, .Hug, look.faint)
+                .Unended => v.text_box("unended", "No line break at the end of the file", .Hug, .Hug, look.faint)
+                _ => if r.odd is .Some(k) {
+                    let rich = s.odd[k]
+                    rich_line(mut v, 0, rich.text, cut_line(rich.text, rich.spans, r.from, r.to, 0.0), CODE_LINE, look.text, false)
+                } else {
+                    let line: view str = if r.kind is .Gone { change.before[r.from..r.to] } else { change.after[r.from..r.to] }
+                    v.text_box("line", line, .Hug, .Hug, look.text.mono)
+                }
+            }
+        }
+    }
+}
+
+/// A change that waits. `top` scrolls to where the card starts.
+priv fn draw_card(mut v: ui.View<view.Msg>, c: Card, change: domain.FileChange, seen: Seen, top: view.Scroll) {
+    let style = v.style(ui.Style { bg: .Some(ink(0x201D20)), border: .Some(c_rose()), border_w: 1.5, radius: 13.0 })
+    let head = faces(mut v, BASE_PT, c_text())
+    let quiet = faces(mut v, UI_PT, c_muted())
+    let head_h = height_of(c.head_lines, BODY_LINE)
+    v.col("card", ui.Box { w: .Fill, h: .Fill, style, pad: ui.Insets.all(CARD_PAD) }) { mut v =>
+        v.describe(0, c.head.text)
+        v.row("head", ui.Box { h: .Fixed(head_h), gap: 8.0 }) { mut v =>
+            v.row("mark", ui.Box { w: .Fixed(18.0), h: .Fixed(BODY_LINE), align: .Center }) { mut v => icon(mut v, "icon", if c.creates { "doc.badge.plus" } else { "pencil" }, 14.0, c_rose()) }
+            rich_lines(mut v, "lines", c.head.text, c.head_lines, BODY_LINE, head, false, Seen { y: seen.y + CARD_PAD, height: seen.height })
+        }
+        v.spacer("gap", .Fixed(1.0), .Fixed(CARD_GAP))
+        draw_diff(mut v, c.diff, change, Seen { y: seen.y + CARD_PAD + head_h + CARD_GAP, height: seen.height })
+        v.spacer("gap2", .Fixed(1.0), .Fixed(CARD_GAP))
+        // The heading and the notes are out of sight down here, so they come again.
+        if c.path is .Some(path) {
+            if c.diff.notes.len() > 0 { v.col("warnings", ui.Box { w: .Fill, h: .Fixed(notes_height(c.diff)) }) { mut v => draw_notes(mut v, c.diff) } }
+            v.row("again", ui.Box { h: .Fixed(CARD_PATH), gap: 10.0, align: .Start }) { mut v =>
+                v.row("path", ui.Box { w: .Fill, h: .Fixed(24.0), align: .Center }) { mut v => rich_line(mut v, 0, path.text, whole_line(path), 20.0, quiet, false) }
+                button(mut v, "top", "arrow.up", "Read from the top", .Quiet, 24.0, true, .Scroll { to: top })
+            }
+        }
+        v.row("foot", ui.Box { h: .Fixed(CARD_FOOT), gap: 10.0, align: .Center }) { mut v =>
+            button(mut v, "allow", "", "Allow", .Primary, CARD_FOOT, true, .AnswerChange { spot: c.at.spot, call: c.at.call, allow: true })
+            button(mut v, "refuse", "", "Don't allow", .Outline, CARD_FOOT, true, .AnswerChange { spot: c.at.spot, call: c.at.call, allow: false })
+            v.spacer("push", .Fill, .Fixed(1.0))
+            draw_counts(mut v, c.diff.added, c.diff.removed)
+        }
+    }
+}

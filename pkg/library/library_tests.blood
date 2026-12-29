@@ -146,10 +146,15 @@ test "every weight type the engine reads is ready" {
 
 test "every other weight type is refused by name" {
     provide { std.sys.MemFs } {
+        // Numbers and names as in ggml's own list, `enum ggml_type` in ggml.h.
+        for c in [(6u32, "Q5_0"), (7, "Q5_1"), (10, "Q2_K"), (11, "Q3_K"), (13, "Q5_K"), (16, "IQ2_XXS"), (18, "IQ3_XXS"), (20, "IQ4_NL"), (23, "IQ4_XS")] {
+            let m = listed("m.gguf", build(Fake { weight_type: c.0, file_type: .Some(17) }))?
+            std.test.assert_eq(c.1, reason(m), "${c.1} weights aren't supported yet. Try a Q4_K_M version.")
+        }
         for t in 0..=gguf.MAX_GGML_TYPE {
             if accepted().contains(t) || gguf.block_layout(t) is .None { continue }
             let m = listed("m.gguf", build(Fake { weight_type: t, file_type: .Some(17) }))?
-            std.test.assert_eq(weight_label(t), reason(m), "${weight_label(t)} weights aren't supported yet. Try a Q4_K_M version.")
+            assert m.support is .Unsupported { .. }
         }
     }
 }
@@ -349,6 +354,9 @@ test "names are readable even when the file's own name is no help" {
             ("tiny.gguf", "  Tiny\n\tChat \u{0007} ", "Tiny Chat"),
             ("tiny.gguf", "models/acme/Tiny-Chat-0.6B", "Tiny Chat 0.6B"),
             ("tiny.gguf", "Tiny Chat-2 (test)", "Tiny Chat-2 (test)"),
+            ("tiny.gguf", "Tiny Chat 4B Instruct Awq", "Tiny Chat 4B Instruct"),
+            ("tiny.gguf", "Tiny-Chat-4B-GPTQ", "Tiny Chat 4B"),
+            ("tiny.gguf", "Awq", "Awq"),
             ("My Model-Q4_K_M.gguf", "", "My Model"),
             ("tiny-Q4_0-chat.gguf", "---", "tiny chat"),
             ("Tiny-Chat-1B-Q4_K_M.gguf", "", "Tiny Chat 1B"),

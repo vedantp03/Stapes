@@ -1,0 +1,115 @@
+namespace workspace
+
+/// A new folder that isn't hidden, as the ones from `TempDir` are.
+priv fn visible_folder(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "/private/tmp/stapes-$name-${std.os.current_pid()}"
+    std.sys.Fs.make_dir_all(path)?
+    path
+}
+
+priv fn why(folder: str, home: str) -> str needs { std.sys.Fs, std.os.Libc } {
+    let problem = folder_problem(folder, home) ?? "fine"
+    problem.replace(" $PICK", "")
+}
+
+/// Checks folders given by the end of their path, which follows `home`.
+priv fn assert_refused(home: str, want: str, ends: Vec<str>) needs { std.sys.Fs, std.os.Libc, std.test.Asserts } {
+    for end in ends { std.test.assert_eq_str(end, why("$home$end", home), want) }
+}
+
+test "a project folder in the home folder is fine, also through a link" {
+    provide { std.sys.Host, std.os.Libc } {
+        let base = visible_folder("fine")?
+        defer std.sys.Fs.remove_tree(base) ?? ()
+        let home = "$base/home"
+        std.sys.Fs.make_dir_all("$home/Desktop/My game")?
+        std.sys.Fs.make_dir_all("$home/Library")?
+        std.sys.Fs.make_dir_all("$home/.stapes")?
+        std.sys.Fs.symlink("Desktop/My game", "$home/game")?
+        for folder in ["$home/Desktop/My game", "$home/Desktop/My game/", "$home/Desktop", "$home/game", "$home/Library/../Desktop"] {
+            std.test.assert_eq_str(folder, why(folder, home), "fine")
+            // Without a home folder there is nothing more to protect in it.
+            std.test.assert_eq_str(folder, why(folder, ""), "fine")
+            std.test.assert_eq_str(folder, why(folder, "/nowhere"), "fine")
+        }
+    }
+}
+
+test "folders that are too wide or private are refused, however their path is written" {
+    provide { std.sys.Host, std.os.Libc } {
+        let base = visible_folder("private")?
+        defer std.sys.Fs.remove_tree(base) ?? ()
+        let home = "$base/home"
+        for path in ["Desktop/game/.git/hooks", "Library/Keychains", ".stapes/chats", ".ssh"] { std.sys.Fs.make_dir_all("$home/$path")? }
+        for (target, name) in [("..", "up"), ("../Library", "settings"), ("../.ssh", "keys"), ("/", "disk")] {
+            std.sys.Fs.symlink(target, "$home/Desktop/$name")?
+        }
+        assert_refused(home, "This is your whole home folder.", ["", "/", "/Desktop/..", "/Desktop/up"])
+        assert_refused(home, "Your whole home folder is in here.", ["/.."])
+        assert_refused(home, "This is a whole disk.", ["/Desktop/disk"])
+        assert_refused(home, "Apps keep their settings and data here.", ["/Library", "/Library/Keychains", "/Desktop/settings", "/Desktop/settings/Keychains"])
+        assert_refused(home, "Stapes keeps your chats here.", ["/.stapes", "/.stapes/chats"])
+        assert_refused(home, "Hidden folders hold settings and passwords.", ["/.ssh", "/Desktop/keys", "/Desktop/game/.git", "/Desktop/game/.git/hooks"])
+        if std.sys.Fs.exists("$base/HOME")? {
+            assert why("$base/HOME", home) == "This is your whole home folder."
+            assert why("$home/library/keychains", home) == "Apps keep their settings and data here."
+            assert why("$home/.STAPES", home) == "Stapes keeps your chats here."
+        }
+    }
+}
+
+test "the app's own folder is refused where it really is" {
+    provide { std.sys.Host, std.os.Libc } {
+        let base = visible_folder("moved")?
+        defer std.sys.Fs.remove_tree(base) ?? ()
+        std.sys.Fs.make_dir_all("$base/home/work/data/chats")?
+        std.sys.Fs.make_dir_all("$base/home/work/game")?
+        std.sys.Fs.symlink("work/data", "$base/home/.stapes")?
+        for folder in ["work/data", "work/data/chats", "work"] {
+            std.test.assert_eq_str(folder, why("$base/home/$folder", "$base/home"), "Stapes keeps your chats here.")
+        }
+        assert why("$base/home/work/game", "$base/home") == "fine"
+    }
+}
+
+test "disks and the folders of macOS are refused" {
+    provide { std.sys.Host, std.os.Libc } {
+        assert why("/", "/nowhere") == "This is a whole disk."
+        for folder in ["/System", "/System/Library", "/system/library", "/Library", "/Library/Fonts", "/Applications", "/usr", "/usr/local", "/usr/bin",
+                       "/bin", "/sbin", "/etc", "/private/etc", "/var", "/var/db", "/private/var/db", "/private/var/folders", "/private", "/tmp",
+                       "/private/tmp", "/dev", "/Users", "/Users/Shared", "/Volumes", "/System/Volumes/Data"] {
+            std.test.assert_eq_str(folder, why(folder, "/nowhere"), "This folder belongs to macOS or its apps.")
+        }
+    }
+}
+
+test "a folder inside the temporary folder of macOS is fine" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.test.TempDir.with_prefix("files")?
+        defer std.test.TempDir.close_quiet(move t)
+        // The part of its path that isn't hidden.
+        let folder = t.path()[..t.path().find("/.")?].clone()
+        if !folder.starts_with("/private/var/folders/") { std.test.skip("temporary files are kept elsewhere") }
+        assert why(folder, "/nowhere") == "fine"
+    }
+}
+
+test "what isn't a folder that can be changed is refused" {
+    provide { std.sys.Host, std.os.Libc } {
+        let base = visible_folder("closed")?
+        defer std.sys.Fs.remove_tree(base) ?? ()
+        let home = "$base/home"
+        for name in ["fixed", "shut"] { std.sys.Fs.make_dir_all("$home/$name")? }
+        put("$home/a.txt", "x")?
+        std.sys.Fs.symlink("gone", "$home/broken")?
+        set_mode("$home/fixed", 0o555)?
+        set_mode("$home/shut", 0o000)?
+        assert why("$home/fixed", home) == "You don't have permission to change files in this folder."
+        assert why("$home/shut", home) == "You don't have permission to open this folder."
+        assert why("$home/a.txt", home) == "This is a file, not a folder."
+        for folder in ["$home/gone", "$home/broken", "$home/a.txt/b", "$home/\0", "/\u{0}"] {
+            std.test.assert_eq_str(folder, why(folder, home), "This folder can't be found.")
+        }
+        for folder in ["", ".", "home", "~", "~/Desktop"] { std.test.assert_eq_str(folder, why(folder, home), "This is not a folder.") }
+    }
+}

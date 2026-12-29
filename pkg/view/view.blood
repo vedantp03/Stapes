@@ -17,7 +17,7 @@ pub fn draw(s: view.State, mut v: ui.View<view.Msg>) {
             .Server => draw_server(s, l, mut v)
         }
         v.key(.Char { ch: 'n' }, ui.Mods { cmd: true }, .NewChat)
-        if s.confirm_delete is .Some(_) { v.key(.Escape, ui.Mods {}, .CancelDelete) } else if s.replying { v.key(.Escape, ui.Mods {}, .Stop) }
+        if s.confirm_delete is .Some(_) { v.key(.Escape, ui.Mods {}, .CancelDelete { keyed: false }) } else if s.replying { v.key(.Escape, ui.Mods {}, .Stop) }
     }
 }
 
@@ -30,15 +30,22 @@ priv fn draw_main(s: view.State, l: Look, mut v: ui.View<view.Msg>) {
     let width = std.num.max<f32>(v.width() - SIDEBAR_W - 1.0, 320.0)
     let column = std.num.min<f32>(COLUMN_W, width - 2.0 * 28.0)
     let note = wrap_notice(mut v, s.notice, column)
-    let height = std.num.max<f32>(v.height() - FIELD_H - COMPOSER_PAD - COMPOSER_GAP - notice_height(note), 60.0)
-    v.col("main", ui.Box { w: .Fixed(width), h: .Fill, gap: COMPOSER_GAP }) { mut v =>
-        if open_chat(s) is .Some(i) { draw_transcript(s, s.conversations[i], mut v, width, height) } else { draw_welcome(s, l, mut v, height) }
-        draw_composer(s, note, l, mut v, column)
+    // A short window keeps room for the conversation.
+    let most = std.num.min<u64>(EDIT_LINES, std.num.max<f32>((v.height() - 300.0) / EDIT_LINE, 1.0).to_u64())
+    let page = lay_page(mut v, s.composer, words_width(s, column), most)
+    let folder = if open_chat(s) is .Some(i) { s.conversations[i].folder.clone() } else { "" }
+    let bar = if folder.is_empty() { 0.0 } else { FOLDER_BAR }
+    let height = std.num.max<f32>(v.height() - bar - bar_height(page) - COMPOSER_PAD - COMPOSER_GAP - notice_height(note), 60.0)
+    v.col("main", ui.Box { w: .Fixed(width), h: .Fill }) { mut v =>
+        if !folder.is_empty() { draw_folder_bar(mut v, folder, width) }
+        if open_chat(s) is .Some(i) { draw_transcript(s, s.conversations[i], mut v, width, height) } else { draw_welcome(s, l, mut v, width, height) }
+        v.spacer("gap", .Fill, .Fixed(COMPOSER_GAP))
+        draw_composer(s, note, move page, mut v, column)
     }
 }
 
 /// What the main area says before the first message.
-priv fn draw_welcome(s: view.State, l: Look, mut v: ui.View<view.Msg>, height: f32) {
+priv fn draw_welcome(s: view.State, l: Look, mut v: ui.View<view.Msg>, width: f32, height: f32) {
     let big = type_style(mut v, 22.0, ui.FACE_SEMIBOLD, c_text())
     let ready = count_ready(s)
     v.col("welcome", ui.Box { w: .Fill, h: .Fixed(height), align: .Center, justify: .Center, gap: 7.0 }) { mut v =>
@@ -63,6 +70,7 @@ priv fn draw_welcome(s: view.State, l: Look, mut v: ui.View<view.Msg>, height: f
         } else {
             v.text_box("head", "What would you like to ask?", .Hug, .Hug, big)
             v.text_box("one", "The model runs on this Mac. Your messages never leave it.", .Hug, .Hug, l.muted)
+            draw_folder_choice(mut v, l, s.folder, width)
         }
     }
 }

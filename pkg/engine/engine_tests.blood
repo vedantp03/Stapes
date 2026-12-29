@@ -300,10 +300,10 @@ test "a program that takes the port while the model loads is not mistaken for th
         defer std.test.TempDir.close_quiet(move dir)
         let e = Engine.start(config(dir, stand_in(dir, "MOCK_LOAD_MS=60000")?)?)
         errdefer engine.Engine.stop(move e)
-        assert !e.listening()
+        assert e.reach() == .Unknown
         // The stranger here is this test itself.
         let stranger = std.sys.Net.listen(std.sys.SocketAddr.localhost(e.port()), std.sys.ListenOptions {})?
-        assert !e.listening()
+        assert e.reach() == .Unknown
         std.sys.Net.close_quiet(move stranger)
         e.stop()
     }
@@ -316,7 +316,7 @@ test "the engine itself is known to be listening once it answers" {
         let good = Engine.start(config(dir, stand_in(dir, "MOCK_LOAD_MS=50")?)?)
         errdefer engine.Engine.stop(move good)
         assert healthy_within(good.port(), 5)?
-        assert good.listening()
+        assert good.reach() == .ThisMac
         good.stop()
     }
 }
@@ -466,7 +466,7 @@ test "an engine that listens to the whole network is not accepted" {
             errdefer engine.Engine.stop(move e)
             let deadline = std.sys.Clock.now() + 10 * SECOND_NS
             while !std.sys.Fs.read_text(cfg.log_path)?.contains("up") && std.sys.Clock.now() < deadline { std.sys.Clock.sleep(std.time.millis(20)) }
-            std.test.assert_eq(address, e.listening(), address == "127.0.0.1")
+            std.test.assert_eq(address, e.reach(), if address == "127.0.0.1" { engine.Reach.ThisMac } else { engine.Reach.Network })
             engine.Engine.stop(move e)
         }
     }

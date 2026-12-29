@@ -1,0 +1,320 @@
+/// The composer's text on screen: where its lines break, where the cursor is, and what keys and
+/// clicks do there.
+namespace view
+
+priv const EDIT_LINE: f32 = 22.0
+/// The composer grows to this many lines, then scrolls inside itself.
+priv const EDIT_LINES: u64 = 8
+priv const EDIT_PAD_X: f32 = 14.0
+priv const EDIT_PAD_Y: f32 = 5.0
+
+/// A draft laid out in lines `width` points wide.
+priv struct Page {
+    widths: Widths
+    /// The draft with the text being composed put in at the cursor.
+    text: str
+    lines: Vec<Line>
+    width: f32
+    /// The cursor's offset in `text`, its line and its place across it.
+    caret: u64
+    row: u64
+    x: f32
+    /// The first line on screen, and how many there are.
+    first: u64
+    shown: u64
+    /// How far each line on screen, and one either side, is stretched against `widths`.
+    stretch: Vec<f32>
+}
+
+priv fn lay_page(mut v: ui.View<view.Msg>, d: view.Draft, width: f32, most: u64) -> Page {
+    let widths = measure_widths(mut v)
+    let text = d.value.clone()
+    let caret = d.caret
+    if !d.composing.is_empty() {
+        text = "${d.value[0..d.caret]}${d.composing}${d.value[d.caret..d.value.len()]}"
+        caret += d.composing.len()
+    }
+    learn(mut widths, mut v, text)
+    let lines = wrap(widths, text, [], BASE_PT, width)
+    let shown = std.num.min<u64>(lines.len(), std.num.max<u64>(most, 1))
+    let p = Page { widths: move widths, text: move text, lines: move lines, width, caret, row: 0, x: 0.0, first: 0, shown, stretch: [] }
+    p.row = row_of(p, caret)
+    p.x = x_of(p, mut v, p.row, caret)
+    p.first = first_row(d, p)
+    for i in p.first.saturating_sub(1)..std.num.min<u64>(p.first + shown + 1, p.lines.len()) {
+        let l = p.lines[i]
+        p.stretch.push(if l.w > 0.0 { x_across(p, mut v, l, l.to) / plain_width(p, l, l.to) } else { 1.0 })
+    }
+    p
+}
+
+/// The first line to show: the cursor's line stays on screen unless the wheel has moved away from it.
+priv fn first_row(d: view.Draft, p: Page) -> u64 {
+    let most = p.lines.len() - p.shown
+    let first = std.num.min<u64>(std.num.max<f32>(d.top, 0.0).round().to_u64(), most)
+    if d.adrift { return first }
+    if p.row < first { return p.row }
+    if p.row >= first + p.shown { p.row + 1 - p.shown } else { first }
+}
+
+priv fn page_height(p: Page) -> f32 { p.shown.to_f32() * EDIT_LINE + 2.0 * EDIT_PAD_Y }
+
+/// The line holding offset `at`. Where a long line was broken, that is the start of the next one.
+priv fn row_of(p: Page, at: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = p.lines.len() - 1
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2
+        if p.lines[mid].from <= at { lo = mid } else { hi = mid - 1 }
+    }
+    lo
+}
+
+/// The furthest the cursor goes on a line. A broken line's very end belongs to the next line.
+priv fn line_end(p: Page, row: u64) -> u64 {
+    let l = p.lines[row]
+    if row + 1 < p.lines.len() && p.lines[row + 1].from == l.to { ui.prev_utf8_cluster(p.text, l.from, l.to) } else { l.to }
+}
+
+priv fn line_text(p: Page, from: u64, to: u64) -> str {
+    let part = "${p.text[from..to]}"
+    if std.text.contains(part, "\t") { part.replace("\t", TAB) } else { part }
+}
+
+priv fn reads_left(p: Page, l: Line) -> bool { is_rtl(p.text[l.from..l.to]) }
+
+/// The width of a line up to offset `at`, as the text system draws it.
+priv fn x_across(p: Page, mut v: ui.View<view.Msg>, l: Line, at: u64) -> f32 {
+    if at <= l.from { return 0.0 }
+    let part = line_text(p, l.from, std.num.min<u64>(at, l.to))
+    v.measure_text(if reads_left(p, l) { right_to_left(part) } else { part }, body_font(BASE_PT))
+}
+
+/// The same from the table of widths, which is quick but a little off.
+priv fn plain_width(p: Page, l: Line, to: u64) -> f32 {
+    let x: f32 = 0.0
+    let at = l.from
+    while at < to {
+        x += advance(p.widths, p.text, at, .Body)
+        at = next_char(p.text, at)
+    }
+    x
+}
+
+/// Where offset `at` is across the box, from its left edge.
+priv fn x_of(p: Page, mut v: ui.View<view.Msg>, row: u64, at: u64) -> f32 {
+    let l = p.lines[row]
+    let x = std.num.min<f32>(x_across(p, mut v, l, at), p.width)
+    if reads_left(p, l) { p.width - x } else { x }
+}
+
+/// The offset nearest to `x` on a line.
+priv fn offset_at(p: Page, row: u64, x: f32) -> u64 {
+    let l = p.lines[row]
+    let k = p.first.saturating_sub(1)
+    let stretch = if row >= k && row - k < p.stretch.len() { p.stretch[row - k] } else { 1.0 }
+    let want = if reads_left(p, l) { p.width - x } else { x }
+    let end = line_end(p, row)
+    let at = l.from
+    let left: f32 = 0.0
+    while at < end {
+        let step = advance(p.widths, p.text, at, .Body) * stretch
+        if want < left + step / 2.0 { break }
+        left += step
+        at = next_char(p.text, at)
+    }
+    std.num.min<u64>(at, end)
+}
+
+/// The offset under a point in the box. Above it is the line before, below it the line after.
+priv fn offset_under(p: Page, x: f32, y: f32) -> u64 {
+    let down = (y - EDIT_PAD_Y) / EDIT_LINE
+    let row = if down < 0.0 { p.first.saturating_sub(1) } else { std.num.min<u64>(p.first + down.to_u64(), std.num.min<u64>(p.first + p.shown, p.lines.len() - 1)) }
+    offset_at(p, row, x - EDIT_PAD_X)
+}
+
+/// What a click selects: a place, a word or a line, or everything up to it with Shift.
+priv fn press_at(p: Page, d: view.Draft, at: u64, clicks: u32, extend: bool) -> view.Edit {
+    if extend { return .Press { anchor: d.anchor, caret: at } }
+    if clicks == 2 {
+        let (lo, hi) = ui.edit_run(d.value, 0, d.value.len(), at)
+        return .Press { anchor: lo, caret: hi }
+    }
+    if clicks >= 3 {
+        let from = at
+        while from > 0 && d.value.byte(from - 1) != '\n' { from -= 1 }
+        let to = std.text.find_from(d.value, "\n", at) catch { std.NotFound => d.value.len() }
+        return .Press { anchor: from, caret: to }
+    }
+    .Press { anchor: at, caret: at }
+}
+
+/// What a key does to the draft, or nothing when it isn't an editing key.
+priv fn edit_of(p: Page, d: view.Draft, key: ui.KeyIn, mods: ui.Mods) -> Option<view.Edit> {
+    let n = d.value.len()
+    let l = p.lines[p.row]
+    let chosen = d.anchor != d.caret
+    match ui.edit_key(key, mods) {
+        .Move { unit, right, extend } => {
+            // In text that reads right to left, the left arrow goes on through the text.
+            let on = if key is .Left | .Right && reads_left(p, l) { !right } else { right }
+            let to = if unit is .Line { if on { line_end(p, p.row) } else { l.from } } else if chosen && !extend && unit is .Grapheme {
+                if on { chosen_to(d) } else { chosen_from(d) }
+            } else {
+                ui.edit_step(d.value, 0, n, d.caret, on, unit)
+            }
+            return .Some(moved_to(d, to, extend, .None))
+        }
+        .Delete { unit, right } => {
+            if chosen { return .Some(.Insert { text: "" }) }
+            let to = if unit is .Line { if right { l.to } else { l.from } } else { ui.edit_step(d.value, 0, n, d.caret, right, unit) }
+            // At the edge of a line, deleting to the edge takes the line break.
+            if to == d.caret { to = ui.edit_step(d.value, 0, n, d.caret, right, .Grapheme) }
+            return .Some(.Replace { from: d.caret, to, text: "" })
+        }
+        .SelectAll => return .Some(.Select { anchor: 0, caret: n, goal: .None })
+        .Undo => return .Some(.Undo)
+        .Redo => return .Some(.Redo)
+        _ => ()
+    }
+    if mods.ctrl { return .None }
+    match key {
+        .Up | .Down => {
+            let down = key is .Down
+            if mods.cmd { return .Some(moved_to(d, if down { n } else { 0 }, mods.shift, .None)) }
+            let goal = d.goal ?? p.x
+            if !down && p.row == 0 { return .Some(moved_to(d, 0, mods.shift, .None)) }
+            if down && p.row + 1 == p.lines.len() { return .Some(moved_to(d, n, mods.shift, .None)) }
+            .Some(moved_to(d, offset_at(p, if down { p.row + 1 } else { p.row - 1 }, goal), mods.shift, .Some(goal)))
+        }
+        .Enter => if (mods.shift || mods.opt) && !mods.cmd { .Some(.Insert { text: "\n" }) } else { .None }
+        .Space => if mods.cmd { .None } else { .Some(.Insert { text: " " }) }
+        _ => .None
+    }
+}
+
+priv fn moved_to(d: view.Draft, to: u64, extend: bool, goal: Option<f32>) -> view.Edit {
+    .Select { anchor: if extend { d.anchor } else { to }, caret: to, goal }
+}
+
+/// Answers one input event sent to the composer.
+priv fn answer(p: Page, d: view.Draft, ev: ui.InputEvent) -> ui.Reply<view.Msg> {
+    let act: view.Edit = match ev.kind {
+        .Down { button, clicks } => if button is .Left { press_at(p, d, offset_under(p, ev.x, ev.y), clicks, ev.mods.shift) } else { return .Pass }
+        .Move => if d.dragging { .Select { anchor: d.anchor, caret: offset_under(p, ev.x, ev.y), goal: .None } } else { return .Pass }
+        .Up { .. } => .Release
+        .Cancel => .Release
+        .Wheel { dy, .. } => if p.lines.len() > p.shown && dy != 0.0 { turned(p, d, dy / EDIT_LINE) } else { return .Pass }
+        .Key { key, .. } => {
+            // The text system copies the selection itself, and cutting comes back as a field change.
+            match ui.edit_key(key, ev.mods) {
+                .Copy | .Cut => return .Pass
+                .Paste => return .Send(.Paste)
+                _ => ()
+            }
+            if edit_of(p, d, key, ev.mods) is .Some(act) { act } else if key is .Enter { return .Take } else { return .Pass }
+        }
+        .Text { text } => .Insert { text: text.clone() }
+        .Composing { text, .. } => .Compose { text: text.clone() }
+        .Focus => .Focus { on: true }
+        .Blur => .Focus { on: false }
+        _ => return .Pass
+    }
+    .Send(.Composer { change: view.Change { act: move act, top: p.first.to_f32() } })
+}
+
+/// What the field itself reports: a cut, or a screen reader's edits.
+priv fn field_edit(d: view.Draft, change: ui.FieldChange) -> view.Edit {
+    let (from, to) = (change.selection.anchor, change.selection.caret)
+    match change.operation {
+        .Select => .Select { anchor: from, caret: to, goal: .None }
+        .Undo => .Undo
+        .Redo => .Redo
+        .Type | .Commit | .Paste | .Cut => .Replace { from, to, text: change.text.clone() }
+        .Backspace | .ForwardDelete => {
+            let after = change.operation is .ForwardDelete
+            .Replace { from, to: if from == to { ui.edit_step(d.value, 0, d.value.len(), to, after, .Grapheme) } else { to }, text: "" }
+        }
+    }
+}
+
+/// Scrolls by some lines. Small turns add up, and none count past either end.
+priv fn turned(p: Page, d: view.Draft, by: f32) -> view.Edit {
+    let from = if d.adrift { d.top } else { p.first.to_f32() }
+    let most = (p.lines.len() - p.shown).to_f32()
+    .Scroll { to: std.num.min<f32>(std.num.max<f32>(from + by, 0.0), most) }
+}
+
+/// The text, the selection and the cursor, over a field that takes the keys.
+priv fn draw_editor(mut v: ui.View<view.Msg>, s: view.State, move p: Page) {
+    let d = s.composer
+    let hidden = v.style(ui.Style { color: .Some(ui.Color.clear()), caret_ink: .Some(ui.Color.clear()) })
+    let cover = v.style(ui.Style { bg: .Some(c_panel()) })
+    let text = type_style(mut v, BASE_PT, ui.FACE_REGULAR, c_text())
+    let hint = type_style(mut v, BASE_PT, ui.FACE_REGULAR, c_faint())
+    v.stack("words", ui.Box { w: .Fill, h: .Fixed(page_height(p)) }) { mut v =>
+        // Blood's field does what only a field can: it holds the keyboard, brings up input methods
+        // and speaks to screen readers. It draws one line, so it is covered and drawn again here.
+        let field = ui.TextField { value: d.value.clone(), rev: d.rev, selection: ui.FieldSelection { anchor: d.anchor, caret: d.caret } }
+        let spec = ui.FieldSpec { h: .Fill, font: .Some(body_font(BASE_PT)), style: hidden }
+        v.text_field("field", prompt_of(s), field, spec) { move change => .Composer { change: view.Change { act: field_edit(d, change), top: p.first.to_f32() } } }
+        if can_send(s) && d.composing.is_empty() { v.on_key(.Enter, ui.Mods {}, .Send) }
+        v.on_input { move ev => answer(p, s.composer, ev) }
+        v.rect("cover", ui.Box { w: .Fill, h: .Fill, style: cover })
+        v.col("lines", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(EDIT_PAD_X, EDIT_PAD_Y) }) { mut v =>
+            for i in p.first..p.first + p.shown { draw_row(mut v, p, d, i, text) }
+        }
+        if p.text.is_empty() {
+            v.row("prompt", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets.xy(EDIT_PAD_X, 0.0) }) { mut v => line(mut v, "text", prompt_of(s), EDIT_LINE, hint) }
+        }
+        if p.lines.len() > p.shown { draw_thumb(mut v, p) }
+    }
+}
+
+priv fn draw_row(mut v: ui.View<view.Msg>, p: Page, d: view.Draft, i: u64, text: ui.StyleId) {
+    let l = p.lines[i]
+    let rtl = reads_left(p, l)
+    v.stack_ix(i, ui.Box { w: .Fixed(p.width), h: .Fixed(EDIT_LINE) }) { mut v =>
+        let (from, to) = if d.composing.is_empty() { (chosen_from(d), chosen_to(d)) } else { (d.caret, p.caret) }
+        let a = std.num.max<u64>(from, l.from)
+        let b = std.num.min<u64>(to, l.to)
+        if from < to && (a < b || (from <= l.to && to > l.to)) {
+            let x1 = x_of(p, mut v, i, a)
+            let x2 = x_of(p, mut v, i, std.num.max<u64>(a, b))
+            // A chosen line break shows as a little extra.
+            let tail: f32 = if to > l.to && p.text.byte(l.to) == '\n' { 5.0 } else { 0.0 }
+            let x = std.num.min<f32>(x1, x2) - (if rtl { tail } else { 0.0 })
+            let under = !d.composing.is_empty()
+            let style = v.style(ui.Style { bg: .Some(if under { c_text() } else { c_picked() }) })
+            let pad = ui.Insets { left: x, top: if under { EDIT_LINE - 2.0 } else { 0.0 }, right: 0.0, bottom: 0.0, specified: true }
+            v.col("chosen", ui.Box { w: .Fill, h: .Fill, pad }) { mut v =>
+                v.rect("mark", ui.Box { w: .Fixed((x2 - x1).abs() + tail), h: .Fixed(if under { 1.5 } else { EDIT_LINE }), style })
+            }
+        }
+        if l.to > l.from {
+            v.row("text", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: if rtl { .End } else { .Start } }) { mut v =>
+                let words = line_text(p, l.from, if rtl { before_spaces(p.text, l.from, l.to) } else { l.to })
+                v.text_box("t", if rtl { right_to_left(words) } else { words }, .Hug, .Hug, text)
+            }
+        }
+        if cursor_lit(d) && i == p.row {
+            let ink = v.style(ui.Style { bg: .Some(c_rose()), radius: 1.0 })
+            let left = std.num.max<f32>(p.x - 1.0, 0.0)
+            v.col("cursor", ui.Box { w: .Fill, h: .Fill, justify: .Center, pad: ui.Insets { left, top: 0.0, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+                v.rect("bar", ui.Box { w: .Fixed(2.0), h: .Fixed(EDIT_LINE - 3.0), style: ink })
+            }
+        }
+    }
+}
+
+/// Shows which part of a long draft is on screen.
+priv fn draw_thumb(mut v: ui.View<view.Msg>, p: Page) {
+    let track = page_height(p) - 2.0 * EDIT_PAD_Y
+    let all = p.lines.len().to_f32()
+    let h = std.num.max<f32>(track * p.shown.to_f32() / all, 20.0)
+    let y = (track - h) * p.first.to_f32() / (all - p.shown.to_f32())
+    let style = v.style(ui.Style { bg: .Some(c_faint()), radius: 1.5 })
+    v.col("scroll", ui.Box { w: .Fill, h: .Fill, align: .End, pad: ui.Insets { left: 0.0, top: EDIT_PAD_Y + y, right: 1.0, bottom: 0.0, specified: true } }) { mut v =>
+        v.rect("thumb", ui.Box { w: .Fixed(3.0), h: .Fixed(h), style })
+    }
+}

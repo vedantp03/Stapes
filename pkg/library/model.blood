@@ -88,9 +88,15 @@ priv fn text_of(h: Header, span: Option<gguf.Span>) -> str {
     s.to_str(h.bytes) ?? ""
 }
 
-/// `general.name` made presentable. Some converters write a folder path or a "user/repo" there.
+/// `general.name` made presentable. Some converters write a folder path or a "user/repo" there, or
+/// leave the way of shrinking the weights they started from, as Qwen's own 4B file does with "Awq".
+/// That says nothing about the weights in this file, and the list shows their label anyway.
 priv fn title_from(name: str) -> str {
-    readable(std.path.file_name_view_in(.Posix, name) ?? "")
+    let title = readable(std.path.file_name_view_in(.Posix, name) ?? "")
+    for word in [" awq", " gptq"] {
+        if title.lower().ends_with(word) { return title[0..title.len() - word.len()].clone() }
+    }
+    title
 }
 
 /// A text from the file's settings, or "" when it is missing.

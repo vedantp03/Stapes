@@ -1,0 +1,33 @@
+namespace wire
+
+test "requests in the wrong tags are still understood" {
+    // Both seen from Qwen3 0.6B.
+    for text in ["<tools>\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"a.txt\"}}\n</tool_call>", "{\"name\": \"read_file\", \"arguments\": {\"path\": \"a.txt\"}}"] {
+        let .Some(got) = wire.calls_in_text(text, 2) else { fail NotFound {} }
+        assert got.text == "" && got.calls.len() == 1
+        assert got.calls[0].name == "read_file" && got.calls[0].state == .Pending && got.calls[0].id == "rescued_2"
+        assert std.json.Cursor.new(got.calls[0].arguments).field("path")?.as_str()? == "a.txt"
+    }
+}
+
+test "a request that can't be read becomes a failed call that explains itself" {
+    // The quote after the text is missing, as seen from Qwen3 0.6B.
+    let text = "I will do it.\n<tool_call>\n{\"name\": \"write_file\", \"arguments\": {\"path\": \"g.py\", \"content\": \"x'}}\n</tool_call>\n"
+    let .Some(got) = wire.calls_in_text(text, 0) else { fail NotFound {} }
+    assert got.text == "I will do it." && got.calls.len() == 1
+    assert got.calls[0].state == .Failed && got.calls[0].name == "" && got.calls[0].arguments == "{}"
+    assert got.calls[0].result.contains("Send it again")
+}
+
+test "several requests keep their order, and one bad one doesn't spoil the rest" {
+    let text = "<tool_call>{\"name\":\"list_files\",\"arguments\":{}}</tool_call><tool_call>{bad}</tool_call><tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"b\"}}"
+    let .Some(got) = wire.calls_in_text(text, 0) else { fail NotFound {} }
+    assert [c.name.clone() for c in got.calls] == ["list_files", "", "read_file"]
+    assert [c.id.clone() for c in got.calls] == ["rescued_0", "rescued_1", "rescued_2"]
+}
+
+test "ordinary answers are left alone" {
+    for text in ["", "Hello.", "Put it between <tools> and </tools> in the file.", "{\"name\": \"Sam\", \"age\": 3}", "Use {braces}.", "<tool_call> is a tag."] {
+        std.test.assert_eq(text, wire.calls_in_text(text, 0) is .None, true)
+    }
+}

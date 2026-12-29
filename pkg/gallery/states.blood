@@ -243,5 +243,116 @@ pub fn shots() -> Vec<Shot> {
     out.push(Shot { name: "20-reasoning-closed", state: open.clone() })
     open.open_reasoning = .Some(view.Spot { chat: 9, message: 1 })
     out.push(Shot { name: "21-reasoning-open", state: move open })
+
+    let code = long.clone()
+    code.composer.set("Why does this print twice?\n\ndef count(path):\n\tfor line in open(path):\n\t\tprint(line)\n\treturn 0")
+    out.push(Shot { name: "22-composer-lines", state: code.clone(), writing: true })
+    code.composer.set(PASTED)
+    out.push(Shot { name: "23-composer-scrolls", state: code.clone(), writing: true })
+    out.push(Shot { name: "24-composer-minimum", state: code.clone(), w: 760.0, h: 480.0, writing: true })
+    code.composer.set("The first line is here.\n\nThis one is long enough to wrap in the composer, so the selection covers two lines on screen before it ends.\n\t\u{5E9}\u{5DC}\u{5D5}\u{5DD} \u{5E2}\u{5D5}\u{5DC}\u{5DD} \nLast line.")
+    code.composer.anchor = 10
+    code.composer.caret = 118
+    out.push(Shot { name: "25-composer-selection", state: move code, writing: true })
+
+    out.push(Shot { name: "26-wide-tables", state: one_reply("Compare these cities", "${wide_table(14, 2)}\n\n${wide_table(6, 2)}"), h: 1500.0 })
+    out.push(Shot { name: "27-wide-table-minimum", state: one_reply("Compare these cities", wide_table(14, 2)), w: 760.0, h: 480.0 })
+    out.push(Shot { name: "28-forty-columns", state: one_reply("All of it", wide_table(40, 1)), h: 1700.0 })
+    out.push(Shot { name: "29-lists-and-marks", state: one_reply("Lists", MARKS), h: 1450.0 })
+    out.push(Shot { name: "30-lists-and-marks-minimum", state: one_reply("Lists", MARKS), w: 760.0, h: 1500.0 })
+    let long_notice = usual()
+    long_notice.engine = .Stopped
+    long_notice.notice = "The engine stopped. ${"It printed a long message that explains very little, one part after another. ".repeat(24)}"
+    out.push(Shot { name: "31-long-notice", state: move long_notice, w: 760.0, h: 480.0 })
+    let busy = long.clone()
+    busy.composer.set("Thanks!")
+    out.push(Shot { name: "32-focus-chat", state: busy.clone(), tabs: 2 })
+    out.push(Shot { name: "33-focus-conversation", state: busy.clone(), tabs: 12 })
+    out.push(Shot { name: "34-focus-composer", state: busy.clone(), tabs: 15 })
+    out.push(Shot { name: "35-focus-send", state: busy.clone(), tabs: 17 })
+    out.push(Shot { name: "39-focus-hidden-bin", state: busy.clone(), tabs: 7 })
+    busy.sheet = .Models
+    out.push(Shot { name: "36-focus-model", state: busy.clone(), tabs: 4 })
+    busy.sheet = .None
+    out.push(Shot { name: "37-mouse-press", state: busy.clone(), pointer: .Some((996.0, 678.0)), pressed: true })
+    out.push(Shot { name: "38-mouse-press-chat", state: move busy, pointer: .Some((90.0, 74.0)), pressed: true })
+    folder_shots(mut out)
     out
 }
+
+priv fn one_reply(asked: str, text: str) -> view.State {
+    let s = usual()
+    put_first(mut s, chat(6, asked, [said(asked), reply(text)]))
+    s.selected = .Some(0)
+    s.scroll = .At { spot: view.Spot { chat: 6, message: 0 }, offset: 0.0 }
+    s
+}
+
+/// A table of cities, `cols` columns wide.
+priv fn wide_table(cols: u64, rows: u64) -> str {
+    let names = ["City", "Country", "Population", "Area", "Founded", "Phone code", "Main language", "Time zone", "Airport", "Average rent", "Best season", "Metro lines", "River", "Known for"]
+    let first = ["Lisbon", "Portugal", "545,000", "100 km\u{B2}", "1147", "+351", "Portuguese", "WET", "Lisbon Airport", "1,200 euros", "Spring", "4", "Tagus", "Tiles, trams and custard tarts, and steep streets with a view of the water"]
+    let second = ["Kyoto", "Japan", "1,460,000", "828 km\u{B2}", "794", "+81", "Japanese", "JST", "Itami", "80,000 yen", "Autumn", "2", "Kamo", "Temples and gardens"]
+    let head = "|"
+    let rule = "|"
+    for c in 0..cols {
+        head.push(if c < 14 { " ${names[c]} |" } else { " Year ${2000 + c} |" })
+        rule.push("---|")
+    }
+    let out = "$head\n$rule"
+    for r in 0..rows {
+        out.push("\n|")
+        for c in 0..cols { out.push(if c >= 14 { " ${c * 37 % 100}% |" } else if r == 0 { " ${first[c]} |" } else { " ${second[c]} |" }) }
+    }
+    out
+}
+
+priv const PASTED: str = """
+    import sys
+    from collections import Counter
+
+    def count_words(path):
+        counts = Counter()
+        with open(path) as f:
+            for line in f:
+                counts.update(line.split())
+        return counts
+
+    for word, n in count_words(sys.argv[1]).most_common(10):
+        print(n, word)
+
+    Why is this slow on a 2 GB file?
+    """
+
+priv const MARKS: str = """
+    The price is ~~$50~~ $40, and ~~this **whole** part with `code` in it is long enough to wrap onto the next line, so the mark has to follow it there and stop~~ here it stops. \u{5E9}\u{5DC}\u{5D5}\u{5DD}
+
+    \u{5E9}\u{5DC}\u{5D5}\u{5DD} ~~\u{5E2}\u{5D5}\u{5DC}\u{5DD}~~ **\u{5D8}\u{5D5}\u{5D1}** \u{5DE}\u{5D0}\u{5D5}\u{5D3}
+
+    1\u{FE0F}\u{20E3} turn the proxy off, 2\u{FE0F}\u{20E3} restart the router and 3\u{FE0F}\u{20E3} wait. Press #\u{FE0F}\u{20E3} or *\u{FE0F}\u{20E3} to stop \u{2122}\u{FE0F} \u{2139}\u{FE0F} \u{2194}\u{FE0F} \u{00A9}\u{FE0F} there. 7\u{FE0F}\u{20E3}7\u{FE0F}\u{20E3} Next word.
+
+    8. Eight
+    9. Nine
+    10. Ten, with enough words after it to reach the end of the line and wrap, so the second line can be seen to start under the first one.
+        - Inside ten
+            1. Deeper
+    11. Eleven
+
+    Then the hundreds:
+
+    97. Ninety-seven
+    98. Ninety-eight
+    99. Ninety-nine
+    100. One hundred
+    101. One hundred and one
+
+         | Item | Price |
+         |---|---|
+         | Tea | $4 |
+         | Bread | $6 |
+
+    102. After the table
+
+    > 1999. A year in a quote
+    > 2000. The next one
+    """

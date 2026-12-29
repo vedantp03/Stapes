@@ -13,6 +13,9 @@ Settings come from the environment:
     MOCK_TOKENS=40         reply length, unless the request's max_tokens is smaller
     MOCK_TOKEN_MS=20       wait before each token
     MOCK_THINK=1           send <think> text first
+    MOCK_CALLS=JSON        when the request offers tools, ask for these before replying: a list of
+                           steps, each a list of [tool name, arguments] that are asked for together
+    MOCK_HOST=0.0.0.0      listen there, so that other computers could connect
     MOCK_IGNORE_TERM=1     ignore SIGTERM, to test a forced stop
     MOCK_FAIL=load         print an error and exit 1 instead of listening
     MOCK_FAIL=http400      answer chat requests with status 400 and a JSON error
@@ -51,6 +54,28 @@ def reply_words(count):
     while len(words) < count:
         words += FILLER
     return words[:count]
+
+
+def steps_taken(messages):
+    """How many times the model has used tools since the last question. Checks that each call has its result."""
+    steps, waiting = 0, []
+    for message in messages:
+        if message["role"] == "tool":
+            if not waiting or message["tool_call_id"] != waiting.pop(0):
+                raise ValueError("a tool result without its call")
+            continue
+        if waiting:
+            raise ValueError("a tool call without its result")
+        if message["role"] == "user":
+            steps = 0
+        elif message.get("tool_calls"):
+            steps += 1
+            waiting = [call["id"] for call in message["tool_calls"]]
+            for call in message["tool_calls"]:
+                json.loads(call["function"]["arguments"])
+    if waiting:
+        raise ValueError("a tool call without its result")
+    return steps
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -98,6 +123,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not request["messages"]:
                 raise ValueError("messages is empty")
             limit = int(request.get("max_tokens") or self.server.tokens)
+            step = steps_taken(request["messages"])
+            calls = self.server.calls[step] if request.get("tools") and step < len(self.server.calls) else []
         except (ValueError, KeyError, TypeError) as problem:
             return self.send_error_json(400, f"bad request body: {problem}")
         if self.server.fail == "http400":
@@ -106,7 +133,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         count = min(limit, self.server.tokens)
         reason = "length" if limit < self.server.tokens else "stop"
         if request.get("stream"):
-            self.stream(count, reason)
+            self.stream(count, reason, calls)
         else:
             message = {"role": "assistant", "content": " ".join(reply_words(count))}
             choice = {"index": 0, "message": message, "finish_reason": reason}
@@ -129,7 +156,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
         choice = {"index": 0, "delta": delta, "finish_reason": reason}
         self.send_event(self.envelope("chat.completion.chunk", [choice], tokens))
 
-    def stream(self, count, reason):
+    def send_calls(self, calls):
+        for index, (name, arguments) in enumerate(calls):
+            function = {"name": name, "arguments": json.dumps(arguments)}
+            call = {"index": index, "id": f"call_{time.time_ns()}_{index}", "type": "function", "function": function}
+            self.send_delta({"tool_calls": [call]})
+        self.send_delta({}, "tool_calls", 10 * len(calls))
+        self.send_chunk(b"data: [DONE]\n\n")
+        self.send_chunk(b"")
+        log(f"asked for {len(calls)} tool calls")
+
+    def stream(self, count, reason, calls=()):
         sent = 0
         try:
             self.send_response(200)
@@ -142,6 +179,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 for word in ["<think>\n", *(w + " " for w in THOUGHT), "\n</think>\n\n"]:
                     time.sleep(self.server.token_seconds)
                     self.send_delta({"content": word})
+            if calls:
+                return self.send_calls(calls)
             for word in reply_words(count):
                 if self.server.fail in ("midstream", "drop") and sent >= count // 2:
                     return self.break_stream()
@@ -195,13 +234,14 @@ def main():
         sys.exit("mock_engine: error: cannot load the model: simulated failure (MOCK_FAIL=load)")
 
     try:
-        server = Server(("127.0.0.1", args.port), Handler)
+        server = Server((os.environ.get("MOCK_HOST") or "127.0.0.1", args.port), Handler)
     except OSError as problem:
         sys.exit(f"mock_engine: error: cannot listen on port {args.port}: {problem.strerror}")
     server.model_id = os.path.basename(args.model)
     server.fail = fail
     server.think = os.environ.get("MOCK_THINK") == "1"
     server.tokens = tokens
+    server.calls = json.loads(os.environ.get("MOCK_CALLS") or "[]")
     server.token_seconds = token_seconds
     log(f"listening on 127.0.0.1:{args.port}")
     try:

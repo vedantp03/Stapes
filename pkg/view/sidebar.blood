@@ -1,11 +1,17 @@
 /// The left side: new chat, the list of chats, the local server and the model button.
 namespace view
 
+/// Leaves room for the line that shows where the keyboard is.
+priv const ROW_GAP: f32 = 4.0
+priv const ROW_H: f32 = 32.0
+
 priv fn draw_sidebar(s: view.State, l: Look, mut v: ui.View<view.Msg>) {
     let style = v.style(ui.Style { bg: .Some(c_side()) })
     v.col("sidebar", ui.Box { w: .Fixed(SIDEBAR_W), h: .Fill, style }) { mut v =>
-        v.col("top", ui.Box { pad: ui.Insets.xy(10.0, 10.0) }) { mut v => new_chat_button(mut v, l, s.selected is .None) }
-        v.scroll("chats", ui.Box { h: .Fill, gap: 2.0, pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 10.0, specified: true } }) { mut v =>
+        // The Mac draws the close, minimize and zoom buttons over the window here.
+        v.spacer("title", .Fill, .Fixed(FOLDER_BAR))
+        v.col("top", ui.Box { pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 5.0, specified: true } }) { mut v => new_chat_button(mut v, l, s.selected is .None) }
+        v.scroll("chats", ui.Box { h: .Fill, gap: ROW_GAP, pad: ui.Insets { left: 10.0, top: 5.0, right: 10.0, bottom: 10.0, specified: true } }) { mut v =>
             for i in 0..s.conversations.len() {
                 let c = s.conversations[i]
                 let busy = s.replying && s.replying_in == c.id
@@ -16,20 +22,22 @@ priv fn draw_sidebar(s: view.State, l: Look, mut v: ui.View<view.Msg>) {
             }
         }
         hairline(mut v, "rule")
-        v.col("bottom", ui.Box { gap: 2.0, pad: ui.Insets.xy(10.0, 8.0) }) { mut v =>
+        v.col("bottom", ui.Box { gap: ROW_GAP, pad: ui.Insets.xy(10.0, 8.0) }) { mut v =>
             if s.engine is .Ready { port } { server_row(mut v, l, port) }
             model_button(mut v, l, s)
         }
     }
 }
 
-priv fn row_style(mut v: ui.View<view.Msg>, chosen: bool) -> ui.StyleId {
+/// The look of a row that fills its column and answers to `id`.
+priv fn row_style(mut v: ui.View<view.Msg>, id: ui.Id, chosen: bool) -> ui.StyleId {
     let bg: Option<ui.Color> = if chosen { .Some(c_chosen()) } else { .None }
-    v.style(ui.Style { bg, hover_bg: .Some(if chosen { c_chosen() } else { c_hover() }), pressed_bg: .Some(c_press()), radius: 7.0 })
+    v.style(ui.Style { bg, hover_bg: .Some(if chosen { c_chosen() } else { c_hover() }), pressed_bg: .Some(c_press()), radius: 7.0, focus_for: id })
 }
 
 priv fn new_chat_button(mut v: ui.View<view.Msg>, l: Look, here: bool) {
-    let style = row_style(mut v, here)
+    let id = v.scope_id().child("new")
+    let style = row_style(mut v, id, here)
     v.row("new", ui.Box { h: .Fixed(36.0), gap: 8.0, align: .Center, style, pad: ui.Insets.xy(9.0, 0.0) }) { mut v =>
         v.on_click(.NewChat)
         v.describe(0, "New chat")
@@ -40,30 +48,64 @@ priv fn new_chat_button(mut v: ui.View<view.Msg>, l: Look, here: bool) {
 }
 
 priv fn chat_row(mut v: ui.View<view.Msg>, l: Look, c: domain.Conversation, i: u64, chosen: bool, busy: bool) {
-    let style = row_style(mut v, chosen)
-    let name = title_of(c)
     let id = v.id_at("chat", c.id)
+    let style = row_style(mut v, id, chosen)
+    let name = title_of(c)
     let hot = v.hover_within(id)
-    v.row_at("chat", c.id, ui.Box { h: .Fixed(34.0), gap: 6.0, align: .Center, style, pad: ui.Insets { left: 10.0, top: 0.0, right: 5.0, bottom: 0.0, specified: true } }) { mut v =>
+    let asks = busy && awaits_answer(c)
+    v.row_at("chat", c.id, ui.Box { h: .Fixed(ROW_H), gap: 6.0, align: .Center, style, pad: ui.Insets { left: 10.0, top: 0.0, right: 5.0, bottom: 0.0, specified: true } }) { mut v =>
         v.on_click(.Select { index: i })
-        v.describe(if chosen { ui.SELECTED } else { 0 }, name)
+        v.describe(if chosen { ui.SELECTED } else { 0 }, if asks { "$name, waits for your answer" } else { name })
         line(mut v, "title", name, 18.0, if chosen || hot { l.label } else { l.muted })
-        if busy && !hot {
-            v.row("busy", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center }) { mut v => ui.kit.spinner(mut v, "spinner", 12.0, c_rose()) }
-        } else if hot || chosen {
-            icon_button(mut v, "delete", "trash", "Delete $name", 24.0, 12.0, .AskDelete { id: c.id })
-        }
+        if asks { icon(mut v, "asks", "questionmark.circle.fill", 14.0, c_busy()) } else if busy { ui.kit.spinner(mut v, "busy", 12.0, c_rose()) }
+        bin(mut v, c.id, name, hot || chosen)
     }
+}
+
+/// Whether the last thing the model did was to ask for a change.
+priv fn awaits_answer(c: domain.Conversation) -> bool {
+    let n = c.messages.len()
+    if n == 0 { return false }
+    for call in c.messages[n - 1].calls { if call.state == .Asking { return true } }
+    false
+}
+
+/// Always there for the keyboard, but only drawn when the keyboard is on it or `seen`.
+priv fn bin(mut v: ui.View<view.Msg>, id: u64, name: str, seen: bool) {
+    let look = button_look(v.scope_id().child("delete"), .Quiet, true, 6.0)
+    if !seen {
+        // Nobody can see this much, but Tab skips what isn't drawn at all.
+        look.opacity = 0.001
+        look.hover_opacity = .Some(1.0)
+        look.pressed_opacity = .Some(1.0)
+    }
+    let style = v.style(look)
+    v.row("delete", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center, style }) { mut v =>
+        v.on_click(.AskDelete { id, keyed: false })
+        v.describe(0, "Delete $name")
+        icon(mut v, "icon", "trash", 12.0, c_muted())
+    }
+    on_press_key(mut v, .AskDelete { id, keyed: true }, .AskDelete { id, keyed: true })
+}
+
+/// What Enter and Space do on the control just drawn, when that differs from a click.
+priv fn on_press_key(mut v: ui.View<view.Msg>, move enter: view.Msg, move space: view.Msg) {
+    v.on_key(.Enter, ui.Mods {}, move enter)
+    v.on_key(.Space, ui.Mods {}, move space)
 }
 
 /// Takes the row's place while the user confirms. Cancel sits where the bin was, so an accidental
 /// double click changes nothing.
 priv fn delete_row(mut v: ui.View<view.Msg>, l: Look, id: u64) {
     let style = v.style(ui.Style { bg: .Some(c_tint()), radius: 7.0 })
-    v.row_at("confirm", id, ui.Box { h: .Fixed(34.0), gap: 4.0, align: .Center, style, pad: ui.Insets { left: 10.0, top: 0.0, right: 5.0, bottom: 0.0, specified: true } }) { mut v =>
+    v.row_at("confirm", id, ui.Box { h: .Fixed(ROW_H), gap: 5.0, align: .Center, style, pad: ui.Insets { left: 10.0, top: 0.0, right: 5.0, bottom: 0.0, specified: true } }) { mut v =>
         line(mut v, "ask", "Delete chat?", 18.0, l.label)
-        button(mut v, "yes", "", "Delete", .Danger, 24.0, true, .ConfirmDelete { id })
-        button(mut v, "no", "", "Cancel", .Quiet, 24.0, true, .CancelDelete)
+        button(mut v, "yes", "", "Delete", .Danger, 24.0, true, .ConfirmDelete { id, keyed: false })
+        on_press_key(mut v, .ConfirmDelete { id, keyed: true }, .ConfirmDelete { id, keyed: true })
+        v.on_key(.Escape, ui.Mods {}, .CancelDelete { keyed: true })
+        button(mut v, "no", "", "Cancel", .Quiet, 24.0, true, .CancelDelete { keyed: false })
+        on_press_key(mut v, .CancelDelete { keyed: true }, .CancelDelete { keyed: true })
+        v.on_key(.Escape, ui.Mods {}, .CancelDelete { keyed: true })
     }
 }
 
@@ -73,8 +115,9 @@ priv fn title_of(c: domain.Conversation) -> str {
 }
 
 priv fn server_row(mut v: ui.View<view.Msg>, l: Look, port: u16) {
-    let style = row_style(mut v, false)
-    v.row("server", ui.Box { h: .Fixed(32.0), gap: 8.0, align: .Center, style, pad: ui.Insets.xy(9.0, 0.0) }) { mut v =>
+    let id = v.scope_id().child("server")
+    let style = row_style(mut v, id, false)
+    v.row("server", ui.Box { h: .Fixed(ROW_H), gap: 8.0, align: .Center, style, pad: ui.Insets.xy(9.0, 0.0) }) { mut v =>
         v.on_click(.OpenSheet { sheet: .Server })
         v.describe(0, "Local server")
         icon(mut v, "icon", "network", 13.0, c_muted())
@@ -106,7 +149,7 @@ priv fn count_ready(s: view.State) -> u64 {
 
 priv fn engine_words(s: view.State) -> (str, ui.Color) {
     match s.engine {
-        .Stopped => (if chosen_model(s) is .Some(_) { "Starts with your next message" } else { "Not running" }, c_faint())
+        .Stopped => (if chosen_model(s) is .Some(_) { "Starts when you send" } else { "Not running" }, c_faint())
         .Starting => ("Loading", c_busy())
         .Ready { .. } => ("Ready", c_ready())
         .Failed { .. } => ("Engine failed", c_rose())
@@ -114,7 +157,8 @@ priv fn engine_words(s: view.State) -> (str, ui.Color) {
 }
 
 priv fn model_button(mut v: ui.View<view.Msg>, l: Look, s: view.State) {
-    let style = row_style(mut v, false)
+    let id = v.scope_id().child("model")
+    let style = row_style(mut v, id, false)
     let name = model_title(s)
     let (words, color) = engine_words(s)
     v.row("model", ui.Box { h: .Fixed(50.0), gap: 10.0, align: .Center, style, pad: ui.Insets.xy(9.0, 0.0) }) { mut v =>

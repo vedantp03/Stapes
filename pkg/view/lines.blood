@@ -15,7 +15,14 @@ priv enum Face {
     /// Lines of a code block.
     Mono
     Faint
+    /// The code of a character that can't be seen, in a chip of its own.
+    Hidden
+    /// A dot or an arrow that stands for a space or a tab.
+    Mark
 }
+
+/// Whether text in this face sits in a chip.
+priv fn is_chip(face: Face) -> bool { face is .Code | .Hidden }
 
 /// Bytes `from..to` of a paragraph drawn in one face. Spans cover the text in order, without gaps.
 @derive(Copy, Eq, Show)
@@ -23,6 +30,8 @@ priv struct Span {
     from: u64
     to: u64
     face: Face
+    /// Crossed out.
+    struck: bool = false
 }
 
 /// One line: the spans it holds, cut to the line, and its width in points.
@@ -30,6 +39,9 @@ priv struct Span {
 priv struct Line {
     segs: Vec<Span> = []
     w: f32 = 0.0
+    /// Everything on the line, with the spaces it was broken at. A line break isn't included.
+    from: u64 = 0
+    to: u64 = 0
     /// More text follows that isn't shown, so the line ends in "...".
     cut: bool = false
 }
@@ -42,6 +54,8 @@ priv const CHIP_SCALE: f32 = 0.9
 priv const BASE_PT: f32 = 15.0
 /// Smaller type is set looser than the scaled table says.
 priv const TRACKING_ROOM: f32 = 1.03
+/// How a tab is drawn.
+priv const TAB: str = "    "
 
 /// Character advances at `BASE_PT`, in points.
 priv struct Widths {
@@ -129,20 +143,29 @@ priv fn advance(w: Widths, text: str, at: u64, face: Face) -> f32 {
     let b = text.byte(at)
     let bold = face is .Strong | .Emphasis
     if b < 0x80 {
-        if face is .Mono { return w.mono }
-        if face is .Code { return w.mono * CHIP_SCALE }
+        if face is .Mono | .Mark { return w.mono }
+        if is_chip(face) { return w.mono * CHIP_SCALE }
+        if b == '\t' { return w.body[0] * TAB.len().to_f32() }
         if b < 0x20 || b == 0x7F { return 0.0 }
+        if drawn_as_emoji(text, at + 1) { return w.emoji }
         let i = (b - 0x20).to_u64()
         return if bold { w.strong[i] } else { w.body[i] }
     }
-    let (c, _) = ui.utf8_scalar(text, at, text.len())
+    let (c, len) = ui.utf8_scalar(text, at, text.len())
     if is_wide(c) { return w.wide }
-    if is_emoji(c) { return w.emoji }
+    if is_emoji(c) || drawn_as_emoji(text, at + len) { return w.emoji }
     if find_other(w, c) is .Some(i) {
         let own = if bold { w.other[i].2 } else { w.other[i].1 }
-        return if face is .Code | .Mono { std.num.max<f32>(own, w.mono) } else { own }
+        return if face is .Code | .Mono | .Hidden | .Mark { std.num.max<f32>(own, w.mono) } else { own }
     }
     w.wide * 0.68
+}
+
+/// Whether what follows turns the character before it into an emoji, as in a keycap.
+priv fn drawn_as_emoji(text: str, next: u64) -> bool {
+    if next >= text.len() || text.byte(next) < 0x80 { return false }
+    let c = scalar(text, next)
+    c == 0xFE0F || c == 0x20E3
 }
 
 priv fn next_char(text: str, at: u64) -> u64 {
@@ -182,7 +205,6 @@ priv fn wrap(w: Widths, text: str, spans: [Span], pt: f32, width: f32) -> Vec<Li
     let cut_x: f32 = 0.0
     let at: u64 = 0
     let span: u64 = 0
-    let last = Face.Body
     while at < n {
         if text.byte(at) == '\n' {
             out.push(cut_line(text, spans, from, at, x))
@@ -196,25 +218,25 @@ priv fn wrap(w: Widths, text: str, spans: [Span], pt: f32, width: f32) -> Vec<Li
         while span + 1 < spans.len() && at >= spans[span].to { span += 1 }
         let face = if spans.len() == 0 { Face.Body } else { spans[span].face }
         let step = advance(w, text, at, face) * k
-        if face is .Code && (at == from || last != face) { step += 2.0 * CHIP_PAD }
+        if is_chip(face) && (at == from || at == spans[span].from) { step += 2.0 * CHIP_PAD }
         if x + step > width && at > from && text.byte(at) != ' ' {
             if cut > from {
                 out.push(cut_line(text, spans, from, cut, cut_x))
-                from = cut
-                x = x - cut_x
-            } else {
-                out.push(cut_line(text, spans, from, at, x))
-                from = at
-                x = 0.0
-            }
+                // What follows is measured again, because a chip that was broken gets sides of its own there.
+                at = cut
+                while span > 0 && spans[span].from > at { span -= 1 }
+            } else { out.push(cut_line(text, spans, from, at, x)) }
+            from = at
+            x = 0.0
             cut = from
             cut_x = 0.0
             continue
         }
         let next = next_char(text, at)
         x += step
-        last = face
-        if next < n && breaks_after(scalar(text, at), scalar(text, next)) {
+        // The code of a hidden character stays in one piece.
+        let by_code = span < spans.len() && next == spans[span].to && (face is .Hidden || span + 1 < spans.len() && spans[span + 1].face is .Hidden)
+        if next < n && (by_code || breaks_after(scalar(text, at), scalar(text, next))) {
             cut = next
             cut_x = x
         }
@@ -224,18 +246,32 @@ priv fn wrap(w: Widths, text: str, spans: [Span], pt: f32, width: f32) -> Vec<Li
     out
 }
 
-/// The line holding bytes `from..to`, without the spaces it was broken at.
-priv fn cut_line(text: str, spans: [Span], from: u64, to: u64, w: f32) -> Line {
+/// Where bytes `from..to` end without the spaces at their end.
+priv fn before_spaces(text: str, from: u64, to: u64) -> u64 {
     let end = to
     while end > from && text.byte(end - 1) == ' ' { end -= 1 }
+    end
+}
+
+/// The line holding bytes `from..to`, without the spaces it was broken at.
+priv fn cut_line(text: str, spans: [Span], from: u64, to: u64, w: f32) -> Line {
+    let end = before_spaces(text, from, to)
     let segs: Vec<Span> = []
     if spans.len() == 0 && end > from { segs.push(Span { from, to: end, face: .Body }) }
-    for s in spans {
+    // Hostile text can have a span for every character, so this looks for the first one that counts.
+    let (i, high) = (0u64, spans.len())
+    while i < high {
+        let mid = (i + high) / 2
+        if spans[mid].to <= from { i = mid + 1 } else { high = mid }
+    }
+    while i < spans.len() && spans[i].from < end {
+        let s = spans[i]
         let a = std.num.max<u64>(s.from, from)
         let b = std.num.min<u64>(s.to, end)
-        if a < b { segs.push(Span { from: a, to: b, face: s.face }) }
+        if a < b { segs.push(Span { from: a, to: b, ..s }) }
+        i += 1
     }
-    Line { segs, w }
+    Line { segs, w, from, to }
 }
 
 /// The first `most` lines of `text`. When there are more, the last one is marked as cut and holds
@@ -267,4 +303,26 @@ priv fn is_rtl(text: str) -> bool {
         i += len
     }
     false
+}
+
+/// The width of the longest run of `text` that has no place to break, at most `most`.
+priv fn longest_word(w: Widths, text: str, spans: [Span], pt: f32, most: f32) -> f32 {
+    let widest: f32 = 0.0
+    let x: f32 = 0.0
+    let span: u64 = 0
+    let at: u64 = 0
+    let n = text.len()
+    while at < n && widest < most {
+        while span + 1 < spans.len() && at >= spans[span].to { span += 1 }
+        let face = if spans.len() == 0 { Face.Body } else { spans[span].face }
+        let next = next_char(text, at)
+        let c = scalar(text, at)
+        if c != ' ' && c != '\n' {
+            x += advance(w, text, at, face) * scale_of(pt)
+            widest = std.num.max<f32>(widest, if is_chip(face) { x + 2.0 * CHIP_PAD } else { x })
+        }
+        if next < n && (c == '\n' || breaks_after(c, scalar(text, next))) { x = 0.0 }
+        at = next
+    }
+    std.num.min<f32>(widest, most)
 }

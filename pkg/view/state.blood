@@ -12,6 +12,13 @@ pub struct Spot {
     pub message: u64
 }
 
+/// One thing the model asked to do: the message, and the call's place in it.
+@derive(Copy, Eq, Show)
+pub struct CallSpot {
+    pub spot: view.Spot
+    pub call: u64
+}
+
 /// Where the transcript is scrolled to. A position in another chat counts as `Bottom`.
 @derive(Copy, Eq, Show)
 pub enum Scroll {
@@ -29,8 +36,11 @@ pub struct State {
     /// Index into `models` of the loaded or chosen model.
     pub model: Option<u64> = .None
     pub engine: domain.EngineStatus = .Stopped
-    pub composer: ui.TextField = ui.TextField {}
-    /// True from Send until the reply ends. The last message of the selected chat is being written.
+    pub composer: view.Draft = view.Draft {}
+    /// The project folder the next new chat gets, or "". A chat that has begun has its own in `Conversation.folder`.
+    pub folder: str = ""
+    /// True from Send until the reply ends, through all of its steps when the model works in a folder.
+    /// The last message of that chat is being written, or one of its calls is being carried out or `Asking`.
     pub replying: bool = false
     /// Conversation id that owns the running reply, so switching chats doesn't misplace it.
     pub replying_in: u64 = 0u64
@@ -44,18 +54,29 @@ pub struct State {
     pub scroll: view.Scroll = .Bottom
     /// The finished reply whose reasoning is shown in full.
     pub open_reasoning: Option<view.Spot> = .None
+    /// The settled change that is shown in full.
+    pub open_call: Option<view.CallSpot> = .None
 }
 
 pub enum Msg {
     NewChat
     Select { index: u64 }
-    AskDelete { id: u64 }
-    ConfirmDelete { id: u64 }
-    CancelDelete
-    Composer { change: ui.FieldChange }
+    /// `keyed` in these three says that a key was pressed, not the mouse. Only `focus_after` needs it.
+    AskDelete { id: u64, keyed: bool }
+    ConfirmDelete { id: u64, keyed: bool }
+    CancelDelete { keyed: bool }
+    /// Pass `change` to `State.composer.apply_change`.
+    Composer { change: view.Change }
+    /// Read the clipboard and pass its text to `State.composer.paste`.
+    Paste
     Send
     Stop
     CopyText { text: str }
+    /// Opens the system's folder picker. Only for a chat that hasn't begun.
+    ChooseFolder
+    ClearFolder
+    /// The user's answer to the change that `calls[call]` of the message at `spot` asks for.
+    AnswerChange { spot: view.Spot, call: u64, allow: bool }
     OpenSheet { sheet: view.Sheet }
     CloseSheet
     PickModel { index: u64 }
@@ -64,8 +85,17 @@ pub enum Msg {
     DismissNotice
     /// The user scrolled the transcript. Store it in `State.scroll`.
     Scroll { to: view.Scroll }
-    /// Show all of one reply's reasoning. Closes it when it is already open.
-    ToggleReasoning { spot: view.Spot }
+    /// The user clicked on the conversation, which takes the cursor. `focus_after` gives it back, so
+    /// typing goes on where it was.
+    Write
+    /// Show all of one reply's reasoning, or close it when it is already open. Store `scroll` in
+    /// `State.scroll`, so the heading that was clicked stays where it is.
+    ToggleReasoning { spot: view.Spot, scroll: view.Scroll }
+    /// Show the change that one call made or wanted to make, or close it when it is already open.
+    /// Store `scroll` in `State.scroll` here too.
+    ToggleCall { at: view.CallSpot, scroll: view.Scroll }
+    /// Sent by `app` every `view.BLINK_MS` while `State.composer.blinks()`. Call `State.composer.blink()`.
+    Blink
     /// Sent by `app`, never by the view.
     Tick
     SocketReady

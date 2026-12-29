@@ -129,14 +129,15 @@ test "damaged or newer settings mean defaults, and saving keeps the old file und
             put("$ROOT/settings.json", text)?
             let l = load(ROOT)
             assert l.settings == domain.Settings {}
-            std.test.assert_eq(text, l.skipped, 1)
+            std.test.assert_eq(text, l.settings_unreadable, true)
+            assert l.skipped == 0 && !l.chats_unreadable
             assert std.sys.Fs.read_text("$ROOT/settings.json")? == text
 
             save_settings(ROOT, domain.Settings { thinking: true })?
             assert std.sys.Fs.read_text("$ROOT/settings.unreadable-1.json")? == text
             let after = load(ROOT)
             assert after.settings.thinking
-            assert after.skipped == 0
+            assert !after.settings_unreadable
         }
     }
 }
@@ -302,10 +303,18 @@ test "a failed save keeps damaged settings" {
     }
 }
 
-test "settings that can't be read are counted, and saving doesn't replace them" {
+test "a chats folder that can't be listed is not one damaged chat" {
+    provide { std.sys.MemFs } {
+        put("$ROOT/chats", "a file where the folder should be")?
+        let l = load(ROOT)
+        assert l.chats_unreadable && l.skipped == 0 && !l.settings_unreadable
+    }
+}
+
+test "settings that can't be read are reported, and saving doesn't replace them" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("$ROOT/settings.json")?
-        assert load(ROOT).skipped == 1
+        assert load(ROOT).settings_unreadable
         assert (try save_settings(ROOT, domain.Settings {})) is .Err(_)
         assert names(ROOT)? == "settings.json"
     }

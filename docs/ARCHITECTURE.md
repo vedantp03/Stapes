@@ -11,11 +11,12 @@ It is written in Blood 0.0.25 and talks to a separate engine program, `llama-blo
 | `wire` | Builds HTTP requests and decodes streamed replies. Bytes in, events out. | nothing |
 | `library` | Finds GGUF files and says which ones the engine can load. | files (read only) |
 | `store` | Saves chats and settings. | files |
+| `workspace` | The model's file tools: reads, and proposes and makes changes, inside one folder. | files in that folder |
 | `engine` | Starts, watches and stops the engine. Owns the sockets. | processes, network |
 | `view` | Draws the window from `view.State`. | nothing |
 | `app` | The reducer and window loop. The only package that joins the others. | everything |
 
-`wire`, `library`, `store`, `engine` and `view` depend on `domain` and never on each other.
+`wire`, `library`, `store`, `workspace`, `engine` and `view` depend on `domain` and never on each other.
 
 ## Interfaces
 
@@ -25,8 +26,8 @@ Names, argument order and meaning stay as written here.
 ### `wire`
 
 ```blood
-pub struct ChatOptions { pub max_tokens: u64, pub thinking: bool }
-pub fn chat_request(port: u16, messages: [domain.ChatMessage], opts: wire.ChatOptions) -> std.bytes.Bytes
+pub struct ChatOptions { pub max_tokens: u64, pub thinking: bool, pub system: str = "", pub tools: str = "", pub temperature: Option<u64> = .None }   // tools: a JSON list; temperature: hundredths
+pub fn chat_request(port: u16, messages: [domain.ChatMessage], options: wire.ChatOptions) -> std.bytes.Bytes
 pub fn health_request(port: u16) -> std.bytes.Bytes
 
 pub enum Event {
@@ -34,6 +35,7 @@ pub enum Event {
     Text { text: str }
     Reasoning { text: str }
     Usage { completion_tokens: u64 }
+    Call { id: str, name: str, arguments: str }   // whole calls only, before `Done`
     Done { reason: str }
     Failed { message: str }
 }
@@ -41,6 +43,9 @@ pub struct Decoder { .. }
 pub fn Decoder.new() -> wire.Decoder
 pub fn Decoder.feed(mut d: wire.Decoder, bytes: [u8], mut out: Vec<wire.Event>)
 pub fn Decoder.finish(mut d: wire.Decoder, mut out: Vec<wire.Event>)
+
+pub struct Rescued { pub text: str, pub calls: Vec<domain.ToolCall> }
+pub fn calls_in_text(text: str, taken: u64) -> Option<wire.Rescued>   // tool requests a small model wrote as text
 ```
 
 `feed` accepts any split of the byte stream, down to one byte at a time, including splits inside a UTF-8 character, a chunk header or an SSE line.
@@ -60,7 +65,7 @@ pub fn scan(dirs: [str]) -> Vec<domain.ModelInfo> needs { std.sys.Fs }
 ### `store`
 
 ```blood
-pub struct Loaded { pub settings: domain.Settings, pub conversations: Vec<domain.Conversation>, pub skipped: u64 }
+pub struct Loaded { pub settings: domain.Settings, pub conversations: Vec<domain.Conversation>, pub skipped: u64, pub chats_unreadable: bool, pub settings_unreadable: bool }
 pub fn load(root: str) -> store.Loaded needs { std.sys.Fs }
 pub fn save_settings(root: str, s: domain.Settings) needs { std.sys.Fs } fails { std.sys.IoError }
 pub fn save_conversation(root: str, c: domain.Conversation) needs { std.sys.Fs } fails { std.sys.IoError }
@@ -69,16 +74,43 @@ pub fn delete_conversation(root: str, id: u64) needs { std.sys.Fs } fails { std.
 
 Writes are atomic: a temporary file, then a rename.
 Folders are owner-only, because chats are private.
-A damaged file is skipped and counted, never deleted or overwritten.
+A damaged chat is skipped and counted, never deleted or overwritten.
+Damaged settings and a chats folder that can't be listed are reported on their own.
+
+### `workspace`
+
+```blood
+pub enum Outcome {
+    Done { result: str }                      // a read, already finished
+    Ask { change: domain.FileChange }         // a change, worked out but not made
+    Failed { reason: str }                    // tells the model what to do differently
+}
+pub fn folder_problem(folder: str, home: str) -> Option<str> needs { std.sys.Fs, std.os.Libc }   // why this folder can't be used
+pub fn tools_json() -> str                    // the tool list, as the request carries it
+pub fn instructions(folder: str) -> str needs { std.os.Libc }   // the system message, with what is in the folder
+pub fn run(folder: str, name: str, arguments: str) -> workspace.Outcome needs { std.os.Libc }
+pub fn apply(folder: str, change: domain.FileChange) -> workspace.Outcome needs { std.os.Libc }
+```
+
+The tools are `list_files`, `read_file`, `write_file` and `edit_file`.
+The model's output is untrusted, and so is the text of the files it reads.
+`run` never writes: a change comes back as `Ask`, and only `apply` makes it, after the user has allowed it.
+`apply` refuses if the file is no longer what `before` says, so nothing the user did meanwhile is lost.
+No path can lead outside the folder: not `..`, not an absolute path, not a link.
+Each name is opened relative to its parent folder, which is held open, and never through a link.
+Hidden files are off limits, for reading too.
+The app asks `folder_problem` again before every request, because links in the folder's own path are followed.
+One gap is left: a save by another program in the microseconds between the last comparison in `apply` and its rename is lost.
+There is no tool that deletes files or runs commands.
 
 ### `engine`
 
 ```blood
 pub struct Config { pub program: str, pub model_path: str, pub context_tokens: u64, pub reply_tokens: u64, pub thinking: bool, pub log_path: str }
 pub linear struct Engine { .. }
-pub fn Engine.start(cfg: engine.Config) -> engine.Engine
+pub fn Engine.start(config: engine.Config) -> engine.Engine
 pub fn Engine.port(e: engine.Engine) -> u16
-pub fn Engine.listening(e: engine.Engine) -> bool            // the engine, not another program, holds the port; ask before the first chat
+pub fn Engine.reach(e: engine.Engine) -> engine.Reach        // Unknown, ThisMac or Network: who can connect to the engine itself; ask before the first chat
 pub fn Engine.exited(mut e: engine.Engine) -> Option<str>   // reason, once it has stopped by itself
 pub fn Engine.stop(move e: engine.Engine)                   // terminate, then reap; never leaves a process behind
 

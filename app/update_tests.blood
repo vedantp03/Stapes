@@ -28,11 +28,15 @@ priv fn effects(mut m: app.Model) -> str {
             .StopEngine => "stop"
             .Ask { conversation } => "ask ${conversation.messages.len()}"
             .HangUp => "hangup"
+            .PickFolder => "pick"
+            .RunTool { folder, name, arguments } => "run $folder $name $arguments"
+            .ApplyChange { folder, change } => "apply $folder ${change.path}"
             .SaveConversation { conversation } => "save ${conversation.messages.len()}"
             .DeleteConversation { id } => "delete ${id}"
             .SaveSettings => "settings"
             .Rescan => "rescan"
             .Copy { text } => "copy ${text}"
+            .Paste => "paste"
             .Quit => "quit"
         })
     }
@@ -103,6 +107,36 @@ test "stop before any text gives the question back" {
     assert m.ui.composer.value == "hello" && m.ui.conversations.is_empty() && m.ui.selected is .None
 }
 
+test "a double click on Stop doesn't send the question again, nor a draft" {
+    let m = ready()
+    say(mut m, "hello", 1000u64)
+    app.update(mut m, .Stop, 2000u64)
+    let _ = effects(mut m)
+    // The question is back in the composer, and Send is where Stop was.
+    app.update(mut m, .Send, 2200u64)
+    assert effects(mut m) == "" && !m.ui.replying && m.ui.composer.value == "hello"
+    app.update(mut m, .Send, 2600u64)
+    assert effects(mut m) == "save 1, ask 1"
+
+    app.reply_event(mut m, .Text { text: "Par" }, 3000u64)
+    m.ui.composer.set("half a dra")
+    app.update(mut m, .Stop, 4000u64)
+    let _ = effects(mut m)
+    app.update(mut m, .Send, 4300u64)
+    assert effects(mut m) == "" && m.ui.composer.value == "half a dra"
+    // A clock that was set back doesn't block Send.
+    app.update(mut m, .Send, 100u64)
+    assert m.ui.replying
+}
+
+test "a question that got no answer goes above what was typed since" {
+    let m = ready()
+    say(mut m, "a long question", 1u64)
+    m.ui.composer.set("also")
+    app.reply_event(mut m, .Failed { message: "no" }, 5u64)
+    assert m.ui.composer.value == "a long question\n\nalso"
+}
+
 test "a failed reply says why and gives the question back" {
     let m = ready()
     say(mut m, "first", 1u64)
@@ -147,9 +181,9 @@ test "deleting the chat being written hangs up and removes only that chat" {
     app.update(mut m, .NewChat, 4u64)
     say(mut m, "drop", 5u64)
     let _ = effects(mut m)
-    app.update(mut m, .AskDelete { id: 5u64 }, 6u64)
+    app.update(mut m, .AskDelete { id: 5u64, keyed: false }, 6u64)
     assert effects(mut m) == "" && m.ui.conversations.len() == 2u64
-    app.update(mut m, .ConfirmDelete { id: 5u64 }, 7u64)
+    app.update(mut m, .ConfirmDelete { id: 5u64, keyed: false }, 7u64)
     assert effects(mut m) == "hangup, delete 5"
     assert m.ui.conversations.len() == 1u64 && m.ui.conversations[0].id == 1u64 && !m.ui.replying
 }
@@ -161,7 +195,7 @@ test "deleting a chat above keeps the same chat selected" {
         domain.Conversation { id: 2u64, title: "b", updated_ms: 2u64 }
     ]
     m.ui.selected = .Some(1u64)
-    app.update(mut m, .ConfirmDelete { id: 3u64 }, 9u64)
+    app.update(mut m, .ConfirmDelete { id: 3u64, keyed: false }, 9u64)
     assert m.ui.selected == .Some(0u64) && m.ui.conversations[0].id == 2u64
 }
 
@@ -213,6 +247,14 @@ test "quitting mid-reply saves what was written" {
     assert effects(mut m) == "hangup, save 2, quit"
 }
 
+test "quitting before the first word leaves the question on disk" {
+    let m = ready()
+    say(mut m, "hello", 1u64)
+    assert effects(mut m) == "save 1, ask 1"
+    app.update(mut m, .Quit, 3u64)
+    assert effects(mut m) == "quit"
+}
+
 test "blank lines before a reply are dropped, inside it they stay" {
     let m = ready()
     say(mut m, "hi", 10u64)
@@ -255,9 +297,9 @@ test "scrolling is kept until the next question" {
 test "a reply's thinking opens and closes" {
     let m = ready()
     let spot = view.Spot { chat: 1u64, message: 1u64 }
-    app.update(mut m, .ToggleReasoning { spot }, 1u64)
+    app.update(mut m, .ToggleReasoning { spot, scroll: .Bottom }, 1u64)
     assert m.ui.open_reasoning == .Some(spot)
-    app.update(mut m, .ToggleReasoning { spot }, 2u64)
+    app.update(mut m, .ToggleReasoning { spot, scroll: .Bottom }, 2u64)
     assert m.ui.open_reasoning == .None
 }
 

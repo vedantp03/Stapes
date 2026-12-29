@@ -7,6 +7,9 @@ pub enum Event {
     Text { text: str }
     Reasoning { text: str }
     Usage { completion_tokens: u64 }
+    /// A tool the model wants to use. Always whole, and always just before `Done`. Everything in it
+    /// comes from the model, so `arguments` may not even be JSON.
+    Call { id: str, name: str, arguments: str }
     /// The whole reply arrived. `reason` is the engine's own word, such as "stop" or "length", and
     /// is empty when it gave none.
     Done { reason: str }
@@ -21,6 +24,8 @@ priv const EVENT_MAX: u64 = 1_048_576
 /// How much of a plain answer, such as an HTTP error, is kept to look for a message in.
 priv const PLAIN_MAX: u64 = 65_536
 
+/// The most tool calls in one reply. Real ones have a few.
+priv const CALLS_MAX: u64 = 32
 /// The most bytes of an engine's own error message to pass on.
 priv const MESSAGE_MAX: u64 = 300
 
@@ -47,6 +52,9 @@ priv enum Phase {
     Over
 }
 
+/// A tool call whose pieces are still arriving.
+priv struct PartialCall { id: str = "", name: str = "", arguments: str = "" }
+
 pub struct Decoder {
     priv phase: Phase = .StatusLine
     /// The unfinished HTTP line, and how many more bytes HTTP lines may use before the next data.
@@ -64,6 +72,7 @@ pub struct Decoder {
     /// The data of the event being read. `.None` until its first `data:` line.
     priv data: Option<str> = .None
     priv reason: Option<str> = .None
+    priv calls: Vec<PartialCall> = []
     /// Inside `<think>`.
     priv thinking: bool = false
     /// The answer has begun, so a later `<think>` is only text, such as a model explaining the tag.
@@ -253,6 +262,8 @@ priv fn Decoder.read_delta(mut d: wire.Decoder, json: str, mut out: Vec<wire.Eve
                     out.push(.Reasoning(text))
                 }
                 if delta.opt_str("content")? is .Some(text) { d.read_text(text, mut out) }
+                if delta.opt_field("tool_calls")? is .Some(list) { d.read_calls(list, mut out)? }
+                if d.phase is .Over { return }
             }
             if choice.opt_str("finish_reason")? is .Some(reason) { d.reason = .Some(reason) }
         }
@@ -260,6 +271,22 @@ priv fn Decoder.read_delta(mut d: wire.Decoder, json: str, mut out: Vec<wire.Eve
     if event.opt_field("usage")? is .Some(usage) {
         // Only a figure to show, so an odd one is left out instead of failing the reply.
         if (usage.opt_u64("completion_tokens") ?? .None) is .Some(n) { out.push(.Usage(n)) }
+    }
+}
+
+/// Adds pieces of tool calls. `index` says which call a piece belongs to.
+priv fn Decoder.read_calls(mut d: wire.Decoder, list: std.json.Cursor, mut out: Vec<wire.Event>) fails { std.json.Bad } {
+    let pieces = list
+    while pieces.next_elem()? is .Some(piece) {
+        let index = piece.opt_u64("index")? ?? d.calls.len()
+        // A new call follows the last one. Anything else isn't a real reply.
+        if index > d.calls.len() || index >= CALLS_MAX { return d.fail(UNREADABLE, mut out) }
+        if index == d.calls.len() { d.calls.push(PartialCall {}) }
+        if piece.opt_str("id")? is .Some(id) { d.calls[index].id = id }
+        let .Some(function) = piece.opt_field("function")? else { continue }
+        if function.opt_str("name")? is .Some(name) { d.calls[index].name = name }
+        if function.opt_str("arguments")? is .Some(more) { d.calls[index].arguments.push(more) }
+        if d.calls[index].arguments.len() > EVENT_MAX { return d.fail(TOO_LONG, mut out) }
     }
 }
 
@@ -300,6 +327,10 @@ priv fn Decoder.release(mut d: wire.Decoder, mut out: Vec<wire.Event>) {
 
 priv fn Decoder.done(mut d: wire.Decoder, mut out: Vec<wire.Event>) {
     let reason = std.mem.take(mut d.reason) ?? ""
+    d.release(mut out)
+    for call in std.mem.take(mut d.calls) {
+        out.push(.Call { id: call.id.clone(), name: call.name.clone(), arguments: call.arguments.clone() })
+    }
     d.end(.Done(reason), mut out)
 }
 

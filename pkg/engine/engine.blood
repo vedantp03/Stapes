@@ -42,18 +42,18 @@ priv struct Refused { reason: str }
 
 /// Starts the program and returns at once, long before the model is loaded: `GET /health` answers
 /// when it is ready. A program that can't start is reported by `exited`.
-pub fn Engine.start(cfg: engine.Config) -> engine.Engine needs { std.sys.Fs, std.sys.Net, std.sys.Process } {
+pub fn Engine.start(config: engine.Config) -> engine.Engine needs { std.sys.Fs, std.sys.Net, std.sys.Process } {
     try {
-        let log_start = open_log(cfg.log_path)?
+        let log_start = open_log(config.log_path)?
         let port = free_port()?
         // The helper is ready before the engine exists, so the app can hardly die in between.
         let helper = start_watcher()
-        let child = spawn(cfg, port) catch { engine.Refused { reason } => {
+        let child = spawn(config, port) catch { engine.Refused { reason } => {
             release(move helper)
             fail engine.Refused { reason }
         } }
         let watcher = tell(move helper, "${child.pid()}\n")
-        engine.Engine { port, state: .Running { child: move child, watcher: move watcher }, log_path: cfg.log_path.clone(), log_start }
+        engine.Engine { port, state: .Running { child: move child, watcher: move watcher }, log_path: config.log_path.clone(), log_start }
     } catch {
         engine.Refused { reason } => engine.Engine { port: 0, state: .Ended { reason }, log_path: "", log_start: 0 }
     }
@@ -62,20 +62,33 @@ pub fn Engine.start(cfg: engine.Config) -> engine.Engine needs { std.sys.Fs, std
 /// The port the engine was told to listen on, or 0 when it could not start.
 pub fn Engine.port(e: engine.Engine) -> u16 { e.port }
 
-/// True when the engine itself, and not some other program, is listening on its port, and nothing
-/// outside this Mac can reach it. Ask before the first chat: the port is free while the model loads, so
-/// another program could take it and answer `/health`. Takes about 20 ms.
-pub fn Engine.listening(e: engine.Engine) -> bool needs { std.sys.Process } {
-    let .Running { child, .. } = e.state else { return false }
+/// Who can connect to the engine.
+@derive(Copy, Eq, Show)
+pub enum Reach {
+    /// The engine isn't listening on its port, or that couldn't be found out.
+    Unknown
+    /// Only programs on this Mac.
+    ThisMac
+    /// Other computers too.
+    Network
+}
+
+/// Whether the engine itself, and not some other program, is listening on its port, and who can reach
+/// it. Ask before the first chat: the port is free while the model loads, so another program could take
+/// it and answer `/health`. Takes about 20 ms.
+pub fn Engine.reach(e: engine.Engine) -> engine.Reach needs { std.sys.Process } {
+    let .Running { child, .. } = e.state else { return .Unknown }
     let cmd = std.sys.command("/usr/sbin/lsof")
     cmd.args = ["-nP", "-a", "-g", "${child.pid()}", "-iTCP", "-sTCP:LISTEN", "-Fn"]
     cmd.stdout = .Capture
     cmd.stderr = .Null
     cmd.timeout_ns = 1_000_000_000
-    let out = try { std.sys.Process.run_status(cmd)? } catch { _ => return false }
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return .Unknown }
     // One line per socket, such as "n127.0.0.1:51377". "n*:51377" would be open to the network.
     let sockets = [line.trim().clone() for line in out.stdout.lines() if line.starts_with("n")]
-    out.status == .Code(0) && sockets.contains("n127.0.0.1:${e.port}") && sockets.all { s => s.starts_with("n127.0.0.1:") }
+    if out.status != .Code(0) { return .Unknown }
+    if sockets.any({ s => !s.starts_with("n127.0.0.1:") }) { return .Network }
+    if sockets.contains("n127.0.0.1:${e.port}") { .ThisMac } else { .Unknown }
 }
 
 /// Why the engine is no longer running, or `.None` while it is. Never waits. Call it regularly: it
@@ -168,7 +181,7 @@ priv fn start_watcher() -> Option<std.sys.IoChild> needs { std.sys.Process } {
     (try std.sys.spawn_io(cmd, options)).ok()
 }
 
-priv fn tell(move watcher: Option<std.sys.IoChild>, line: str) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+priv fn tell(move watcher: Option<std.sys.IoChild>, line: str) -> Option<std.sys.IoChild> {
     let .Some(taken) = move watcher else { return .None }
     let w = move taken
     let _ = try w.write_all(line)

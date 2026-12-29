@@ -7,11 +7,19 @@ pub enum Effect {
     StopEngine
     Ask { conversation: domain.Conversation }
     HangUp
+    /// Shows the folder picker, then calls `folder_picked`.
+    PickFolder
+    /// Does what the model asked, then calls `tool_ran`. Never changes a file.
+    RunTool { folder: str, name: str, arguments: str }
+    /// Makes a change the user has allowed, then calls `tool_ran`.
+    ApplyChange { folder: str, change: domain.FileChange }
     SaveConversation { conversation: domain.Conversation }
     DeleteConversation { id: u64 }
     SaveSettings
     Rescan
     Copy { text: str }
+    /// Put the clipboard's text in the composer.
+    Paste
     Quit
 }
 
@@ -24,8 +32,14 @@ pub struct Model {
     pub asked_ms: u64 = 0u64
     /// When Send was last pressed, which is earlier if the model still had to load.
     pub sent_ms: u64 = 0u64
+    /// When Stop last ended a reply.
+    pub stopped_ms: Option<u64> = .None
     pub first_ms: u64 = 0u64
     pub pieces: u64 = 0u64
+    /// How often the model has been asked since the last question.
+    pub steps: u64 = 0u64
+    /// When the change that waits for an answer came on screen.
+    pub shown_ms: u64 = 0u64
 }
 
 /// Position of the conversation with this id.

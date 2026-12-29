@@ -7,15 +7,30 @@ priv struct Desk { s: view.State, sent: Vec<str> = [] }
 priv fn desk_draw(d: Desk, mut v: ui.View<view.Msg>) { view.draw(d.s, mut v) }
 
 priv fn desk_on(mut d: Desk, move msg: view.Msg, move cmds: ui.Cmds<view.Msg>) -> ui.Cmds<view.Msg> {
-    d.sent.push(msg_name(msg))
+    // Moving the cursor asks nothing of the app, so it isn't listed.
+    let name = msg_name(msg)
+    if view.focus_after(d.s, msg) is .Some(id) { cmds.focus(id) }
+    if name != "cursor" { d.sent.push(move name) }
     match move msg {
-        .Composer { change } => { let _ = d.s.composer.apply_change(change) }
+        .Composer { change } => d.s.composer.apply_change(change)
         .Scroll { to } => d.s.scroll = to
-        .ToggleReasoning { spot } => d.s.open_reasoning = if d.s.open_reasoning == .Some(spot) { .None } else { .Some(spot) }
+        .ToggleReasoning { spot, scroll } => {
+            d.s.open_reasoning = if d.s.open_reasoning == .Some(spot) { .None } else { .Some(spot) }
+            d.s.scroll = scroll
+        }
         .OpenSheet { sheet } => d.s.sheet = sheet
         .CloseSheet => d.s.sheet = .None
-        .AskDelete { id } => d.s.confirm_delete = .Some(id)
-        .CancelDelete => d.s.confirm_delete = .None
+        .AskDelete { id, .. } => d.s.confirm_delete = .Some(id)
+        .CancelDelete { .. } => d.s.confirm_delete = .None
+        .ConfirmDelete { id, .. } => {
+            d.s.confirm_delete = .None
+            d.s.conversations.retain { c => c.id != id }
+        }
+        .ToggleCall { at, scroll } => {
+            d.s.open_call = if d.s.open_call == .Some(at) { .None } else { .Some(at) }
+            d.s.scroll = scroll
+        }
+        .Blink => d.s.composer.blink()
         _ => ()
     }
     cmds
@@ -25,10 +40,12 @@ priv fn msg_name(m: view.Msg) -> str {
     match m {
         .NewChat => "new"
         .Select { index } => "select $index"
-        .AskDelete { id } => "ask $id"
-        .ConfirmDelete { id } => "delete $id"
-        .CancelDelete => "keep"
-        .Composer { .. } => "type"
+        .AskDelete { id, .. } => "ask $id"
+        .ConfirmDelete { id, .. } => "delete $id"
+        .CancelDelete { .. } => "keep"
+        .Composer { change } => if change.act is .Focus { .. } | .Release | .Press { .. } { "cursor" } else { "type" }
+        .Paste => "paste"
+        .Write => "cursor"
         .Send => "send"
         .Stop => "stop"
         .CopyText { text } => "copy $text"
@@ -39,7 +56,12 @@ priv fn msg_name(m: view.Msg) -> str {
         .ToggleThinking => "think"
         .DismissNotice => "dismiss"
         .Scroll { to } => if to is .Bottom { "scroll bottom" } else { "scroll" }
-        .ToggleReasoning { spot } => "reasoning ${spot.message}"
+        .ToggleReasoning { spot, .. } => "reasoning ${spot.message}"
+        .ChooseFolder => "choose folder"
+        .ClearFolder => "clear folder"
+        .AnswerChange { spot, call, allow } => "${if allow { "allow" } else { "refuse" }} ${spot.message} $call"
+        .ToggleCall { at, .. } => "open ${at.spot.message} ${at.call}"
+        .Blink => "blink"
         .Tick => "tick"
         .SocketReady => "socket"
         .Quit => "quit"
@@ -110,6 +132,16 @@ priv fn a_desk() -> Desk {
     } }
 }
 
+test "nothing is drawn under the window's close, minimize and zoom buttons" {
+    // They cover the top left corner, down to 24 points on macOS 27.
+    let d = a_desk()
+    let w = open_scene(d)
+    let .Some(new) = w.rect_of(side_id().child("top").child("new")) else { assert false; return }
+    assert new.y >= 28.0
+    // The strip is as high as the folder's bar next to it, so the two line up.
+    assert new.y == FOLDER_BAR
+}
+
 test "the sidebar starts, opens and deletes chats, and deleting takes two different clicks" {
     let d = a_desk()
     let w = open_scene(d)
@@ -127,10 +159,12 @@ test "the sidebar starts, opens and deletes chats, and deleting takes two differ
     // A double click on the bin lands on Cancel, never on Delete.
     let .Some(yes) = w.rect_of(confirm.child("yes")) else { assert false; return }
     assert yes.x + yes.w < spot.x
-    assert click(mut w, mut d, confirm.child("yes"))
     assert click(mut w, mut d, confirm.child("no"))
-    assert d.sent == ["ask 22", "delete 22", "keep"]
     assert w.rect_of(confirm) is .None
+    assert click(mut w, mut d, bin)
+    assert click(mut w, mut d, confirm.child("yes"))
+    assert d.sent == ["ask 22", "keep", "ask 22", "delete 22"]
+    assert w.rect_of(confirm) is .None && w.rect_of(second) is .None
 }
 
 test "typing fills the composer, and Enter and the button send it" {
@@ -228,7 +262,9 @@ test "the server address shows only when the engine is ready" {
     let body = sheet_id().child("body")
     assert click(mut w, mut d, body.child("address").child("copy"))
     assert click(mut w, mut d, body.child("example").child("code").child("head").child("copy"))
-    assert d.sent == ["open server", "copy http://127.0.0.1:4242/v1", "copy ${curl_example(4242)}"]
+    // What the engine asks for: its address, the JSON header and a list of messages.
+    let command = "curl http://127.0.0.1:4242/v1/chat/completions \\\n  -H 'Content-Type: application/json' \\\n  -d '{\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}]}'"
+    assert d.sent == ["open server", "copy http://127.0.0.1:4242/v1", "copy $command"]
     d.s.engine = .Failed { message: "gone" }
     show(mut w, d)
     assert w.rect_of(body) is .None
@@ -259,7 +295,6 @@ test "reply numbers read as plain words" {
     assert facts_of(domain.ChatMessage { role: .Assistant, text: "x", tokens: 1, first_token_ms: 2_345, stopped: true }) == "first token after 2.3 s  \u{00B7}  stopped"
     assert facts_of(domain.ChatMessage { role: .Assistant, text: "x", stopped: true }) == "Stopped"
     assert size_words(396_705_472) == "396 MB" && size_words(6_725_899_104) == "6.7 GB" && size_words(900) == "0 KB"
-    assert context_words(40960) == "40K context" && context_words(0) == "" && context_words(1_048_576) == "1M context"
 }
 
 /// Forty short turns, far taller than the window.
@@ -360,9 +395,6 @@ test "long reasoning is shortened once the answer is there, and opens on a click
     let .Some(short) = w.rect_of(thoughts) else { assert false; return }
     assert click(mut w, mut d, thoughts.child("inner").child("head").child("toggle"))
     assert d.sent == ["reasoning 1"]
-    // Opening it pushes the start of the reply up, so look at it from the start of the chat.
-    d.s.scroll = .At { spot: view.Spot { chat: 11, message: 0 }, offset: 0.0 }
-    show(mut w, d)
     let .Some(tall) = w.rect_of(thoughts) else { assert false; return }
     assert tall.h == THOUGHT_HEAD + 20.0 * THOUGHT_LINE && short.h == THOUGHT_HEAD + 3.0 * THOUGHT_LINE
 }

@@ -1,0 +1,123 @@
+/// How the model works in a project folder: it asks for something, the app does it or asks the user, and
+/// the model hears what came of it. No file changes without the user's answer to that very change.
+namespace app
+
+/// The most times the model is asked for one question. Small models can go round in circles.
+const MAX_STEPS: u64 = 16
+/// The longest reply, in tokens, for a chat with a folder. A whole file has to fit in one.
+const FOLDER_REPLY_TOKENS: u64 = 3072
+
+/// In hundredths. Low, because a small model that improvises gets file names and JSON wrong.
+const FOLDER_TEMPERATURE: u64 = 20
+
+/// The first call of the last message that isn't settled yet.
+priv fn open_call(c: domain.Conversation) -> Option<u64> {
+    if c.messages.is_empty() { return .None }
+    let calls = c.messages[c.messages.len() - 1u64].calls
+    for i in 0..calls.len() { if calls[i].state == .Pending || calls[i].state == .Asking { return .Some(i) } }
+    .None
+}
+
+/// Moves requests that the model wrote as text to where they belong.
+priv fn rescue_calls(mut msg: domain.ChatMessage) {
+    let .Some(got) = wire.calls_in_text(msg.text, msg.calls.len()) else { return }
+    msg.text = got.text.clone()
+    msg.calls.append_cloned(got.calls)
+}
+
+/// Starts the next thing the model asked for. When all are settled, asks the model to go on.
+priv fn next_call(mut m: app.Model, now_ms: u64) {
+    let .Some(at) = m.find(m.ui.replying_in) else { return }
+    if open_call(m.ui.conversations[at]) is .Some(i) {
+        let last = m.ui.conversations[at].messages.len() - 1u64
+        let call = m.ui.conversations[at].messages[last].calls[i].clone()
+        m.effects.push(.RunTool { folder: m.ui.conversations[at].folder.clone(), name: call.name.clone(), arguments: call.arguments.clone() })
+        return
+    }
+    if m.steps >= MAX_STEPS {
+        m.ui.notice = "The model took $MAX_STEPS steps without finishing, so it was stopped. Send a message to let it go on."
+        finish(mut m, now_ms, true)
+        return
+    }
+    m.ui.conversations[at].updated_ms = now_ms
+    m.effects.push(.SaveConversation { conversation: m.ui.conversations[at].clone() })
+    m.ui.conversations[at].messages.push(domain.ChatMessage { role: .Assistant, text: "" })
+    ask(mut m, now_ms)
+}
+
+/// What came of the last `RunTool` or `ApplyChange`.
+pub fn tool_ran(mut m: app.Model, move outcome: workspace.Outcome, now_ms: u64) {
+    if !m.ui.replying || m.waiting { return }
+    let .Some(at) = m.find(m.ui.replying_in) else { return }
+    let .Some(i) = open_call(m.ui.conversations[at]) else { return }
+    let last = m.ui.conversations[at].messages.len() - 1u64
+    match move outcome {
+        .Ask { change } => {
+            m.ui.conversations[at].messages[last].calls[i].change = .Some(change)
+            m.ui.conversations[at].messages[last].calls[i].state = .Asking
+            m.shown_ms = now_ms
+            m.ui.scroll = .Bottom
+            return
+        }
+        .Done { result } => {
+            m.ui.conversations[at].messages[last].calls[i].state = .Done
+            m.ui.conversations[at].messages[last].calls[i].result = result
+        }
+        .Failed { reason } => {
+            m.ui.conversations[at].messages[last].calls[i].state = .Failed
+            m.ui.conversations[at].messages[last].calls[i].result = reason
+        }
+    }
+    // A change on disk must be in the saved chat too, even if the app dies before the reply ends.
+    if m.ui.conversations[at].messages[last].calls[i].change is .Some(_) {
+        m.effects.push(.SaveConversation { conversation: m.ui.conversations[at].clone() })
+    }
+    next_call(mut m, now_ms)
+}
+
+priv fn answer_change(mut m: app.Model, spot: view.Spot, call: u64, allow: bool, now_ms: u64) {
+    if !m.ui.replying || m.ui.replying_in != spot.chat { return }
+    let .Some(at) = m.find(spot.chat) else { return }
+    let last = m.ui.conversations[at].messages.len() - 1u64
+    if spot.message != last || open_call(m.ui.conversations[at]) != .Some(call) { return }
+    if m.ui.conversations[at].messages[last].calls[call].state != .Asking { return }
+    // The second half of a double click on the last change must not allow this one unread.
+    if allow && now_ms >= m.shown_ms && now_ms - m.shown_ms < DOUBLE_CLICK_MS { return }
+    if allow {
+        let .Some(change) = m.ui.conversations[at].messages[last].calls[call].change.clone() else { return }
+        m.ui.conversations[at].messages[last].calls[call].state = .Pending
+        m.effects.push(.ApplyChange { folder: m.ui.conversations[at].folder.clone(), change })
+        return
+    }
+    m.ui.conversations[at].messages[last].calls[call].state = .Refused
+    m.ui.conversations[at].messages[last].calls[call].result = "${view.SAID_NO} Ask what they want instead."
+    next_call(mut m, now_ms)
+}
+
+/// Forgets work that was asked for but not begun, so nothing happens after Stop.
+priv fn drop_queued_work(mut m: app.Model) {
+    m.effects.retain { e => !(e is .RunTool { .. } || e is .ApplyChange { .. }) }
+}
+
+/// Settles calls that will never be carried out.
+pub fn refuse_open_calls(mut c: domain.Conversation, why: str) {
+    for i in 0..c.messages.len() {
+        for k in 0..c.messages[i].calls.len() {
+            let state = c.messages[i].calls[k].state
+            if state == .Pending || state == .Asking {
+                c.messages[i].calls[k].state = .Refused
+                c.messages[i].calls[k].result = why.clone()
+            }
+        }
+    }
+}
+
+/// The user chose a folder for the next chat. `problem` says why it can't be used, if it can't.
+pub fn folder_picked(mut m: app.Model, path: str, problem: Option<str>) {
+    if problem is .Some(why) {
+        m.ui.notice = why.clone()
+        return
+    }
+    m.ui.notice = ""
+    m.ui.folder = path.clone()
+}
