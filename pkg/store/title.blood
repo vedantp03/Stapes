@@ -1,0 +1,87 @@
+namespace store
+
+const TITLE_MAX: u64 = 40
+/// A cut at a word that would leave less than this cuts inside the word instead. It matters for text
+/// written without spaces, such as Chinese.
+const TITLE_MIN: u64 = 20
+/// Enough for 40 of the longest emoji. Without it, one letter under a million accents would be a
+/// title of a megabyte.
+const TITLE_BYTES: u64 = 1200
+
+/// A chat title from the first user message: its first line with any words, without Markdown marks,
+/// cut to 40 characters.
+pub fn title_from(text: str) -> str {
+    for line in text.lines() {
+        let words = plain(line)
+        if has_visible(words) { return shorten(words) }
+    }
+    "New chat"
+}
+
+/// False for empty text and for text made only of invisible joiners and marks.
+priv fn has_visible(s: str) -> bool {
+    for c in s.chars() {
+        if !((c >= 0x200b && c <= 0x200f) || c == 0x2060 || c == 0xfeff || c == 0x20) { return true }
+    }
+    false
+}
+
+/// The words of one line, without Markdown marks. Empty for a rule or the start of a code block.
+priv fn plain(line: str) -> str {
+    let s = one_spaced(line)
+    if s.starts_with("```") || s.starts_with("~~~") { return "" }
+    let start: u64 = 0
+    while mark_end(s, start) is .Some(end) { start = end }
+    let bare = s[start..s.len()].clone().replace("**", "").replace("`", "")
+    if only_marks(bare) { "" } else { std.text.trim(bare) }
+}
+
+/// True for a horizontal rule, a lone bullet and an empty line.
+priv fn only_marks(s: str) -> bool {
+    for c in std.bytes.of_str(s) {
+        if !(c is '-' | '*' | '_' | '=' | '#' | '>' | '+') { return false }
+    }
+    true
+}
+
+/// `line` with each run of blanks and control characters as one space, and none at either end.
+priv fn one_spaced(line: str) -> str {
+    let out = ""
+    let gap = false
+    for c in line.chars() {
+        if std.text.is_whitespace(c) || c < 0x20 || c == 0x7f {
+            gap = true
+        } else {
+            if gap && !out.is_empty() { out.push(" ") }
+            gap = false
+            std.text.push_char(mut out, c)
+        }
+    }
+    out
+}
+
+/// Where the text after a heading, quote or bullet mark at `at` starts, if there is such a mark.
+priv fn mark_end(s: str, at: u64) -> Option<u64> {
+    let end = at
+    while end < s.len() && s.byte(end) == '#' { end += 1 }
+    if end == at && at < s.len() && (s.byte(at) is '>' | '-' | '*' | '+') { end += 1 }
+    if end > at && end < s.len() && s.byte(end) == ' ' { .Some(end + 1) } else { .None }
+}
+
+priv fn shorten(s: str) -> str {
+    let end: u64 = 0
+    let word_end: u64 = 0
+    for count in 0..TITLE_MAX {
+        if end == s.len() { break }
+        if count >= TITLE_MIN && s.byte(end) == ' ' { word_end = end }
+        let next = std.text.next_grapheme(s, end)
+        if next > TITLE_BYTES {
+            if end == 0 { end = std.text.floor_char_boundary(s, TITLE_BYTES) }
+            break
+        }
+        end = next
+    }
+    let whole_word = end == s.len() || s.byte(end) == ' '
+    if !whole_word && word_end > 0 { end = word_end }
+    s[0..end].trim()
+}

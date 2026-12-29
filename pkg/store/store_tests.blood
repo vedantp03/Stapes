@@ -1,0 +1,462 @@
+namespace store
+
+const ROOT: str = "/home/.stapes"
+
+priv fn chat(id: u64, updated_ms: u64, text: str) -> domain.Conversation {
+    domain.Conversation { id, title: "Chat $id", updated_ms, messages: [domain.ChatMessage { role: .User, text: text.clone() }] }
+}
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.write_text(path, text)?
+}
+
+/// Every name in a folder, sorted, joined with spaces.
+priv fn names(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found = [e.name.clone() for e in std.sys.Fs.list(dir)?]
+    found.sort()
+    std.text.join(found, " ")
+}
+
+priv fn ids(l: store.Loaded) -> Vec<u64> { [c.id for c in l.conversations] }
+
+test "a first launch has defaults and leaves the disk alone" {
+    provide { std.sys.MemFs } {
+        let l = load(ROOT)
+        assert l.settings == domain.Settings {}
+        assert l.conversations.is_empty()
+        assert l.skipped == 0
+        assert !std.sys.Fs.exists(ROOT)?
+    }
+}
+
+test "chats and settings come back exactly as they were" {
+    let ugly = "héllo 🌊 👩‍👩‍👧‍👦 \"quoted\" 'single' back\\slash \u{0}\u{1b}\r\n\t</script> \u{2028} 海"
+    let c = domain.Conversation {
+        id: 1_766_900_000_123
+        title: ugly.clone()
+        updated_ms: std.u64.MAX
+        model_path: "/models/my \"best\" model 🌊.gguf"
+        messages: [
+            domain.ChatMessage { role: .User, text: ugly.clone() }
+            domain.ChatMessage { role: .Assistant, text: std.text.repeat(ugly, 20_000), reasoning: ugly.clone(), tokens: 5, first_token_ms: 6, total_ms: 7, stopped: true }
+        ]
+    }
+    let s = domain.Settings { extra_model_dirs: ["/a b", ugly.clone()], last_model_path: ugly.clone(), context_tokens: 1, max_reply_tokens: 2, thinking: true }
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home")?
+        save_settings(ROOT, s)?
+        save_conversation(ROOT, c)?
+        let l = load(ROOT)
+        assert l.skipped == 0
+        assert l.settings == s
+        assert l.conversations == [c]
+        assert names(ROOT)? == "chats settings.json"
+        assert names("$ROOT/chats")? == "1766900000123.json"
+    }
+}
+
+test "saving again replaces the old version" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home")?
+        save_conversation(ROOT, chat(1, 1, std.text.repeat("long ", 1000)))?
+        save_conversation(ROOT, chat(1, 2, "short"))?
+        save_settings(ROOT, domain.Settings { thinking: true })?
+        save_settings(ROOT, domain.Settings { context_tokens: 99 })?
+        let l = load(ROOT)
+        assert l.conversations == [chat(1, 2, "short")]
+        assert l.settings == domain.Settings { context_tokens: 99 }
+        assert names(ROOT)? == "chats settings.json"
+        assert names("$ROOT/chats")? == "1.json"
+    }
+}
+
+/// `good` broken in many ways, and `good` as other versions of the app would write it.
+priv fn broken(good: str) -> Vec<str> {
+    [
+        ""
+        "\u{0}\u{0}\u{0}\u{0}"
+        "null"
+        "[]"
+        "{}"
+        "not JSON"
+        good[0..good.len() - 1].clone()
+        good[0..good.len() / 2].clone()
+        "$good}"
+        "$good$good"
+        good.replace("\"version\":1,", "")
+        good.replace("\"version\":1", "\"version\":0")
+        good.replace("\"version\":1", "\"version\":2")
+        good.replace("\"version\":1", "\"version\":\"1\"")
+        r#"{"version":1}"#
+        r#"{"version":1,"data":null}"#
+        r#"{"version":2,"data":["another","shape"]}"#
+    ]
+}
+
+priv fn saved_text(data: str) -> str { std.json.encode(Saved { version: 1, data: data.clone() }) }
+
+test "a damaged or newer chat is skipped, counted and left as it was" {
+    let texts = broken(saved_text(std.json.encode(chat(5, 5, "hi 🌊"))))
+    texts.push(r#"{"version":1,"data":{"id":"5","title":"t","updated_ms":1}}"#)
+    texts.push(r#"{"version":1,"data":{"id":5,"title":"t"}}"#)
+    for text in texts {
+        provide { std.sys.MemFs } {
+            let path = "$ROOT/chats/5.json"
+            put(path, text)?
+            save_conversation(ROOT, chat(6, 6, "fine"))?
+            let l = load(ROOT)
+            std.test.assert_eq(text, l.skipped, 1)
+            assert ids(l) == [6]
+            assert std.sys.Fs.read_text(path)? == text
+        }
+    }
+}
+
+test "a chat that is not UTF-8 is skipped" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("$ROOT/chats")?
+        std.sys.Fs.write("$ROOT/chats/5.json", [0xff, 0xfe, 0x00])?
+        assert load(ROOT).skipped == 1
+    }
+}
+
+test "damaged or newer settings mean defaults, and saving keeps the old file under another name" {
+    let texts = broken(saved_text(std.json.encode(domain.Settings { last_model_path: "/m.gguf" })))
+    texts.push(r#"{"version":1,"data":{"thinking":"yes"}}"#)
+    for text in texts {
+        provide { std.sys.MemFs } {
+            put("$ROOT/settings.json", text)?
+            let l = load(ROOT)
+            assert l.settings == domain.Settings {}
+            std.test.assert_eq(text, l.skipped, 1)
+            assert std.sys.Fs.read_text("$ROOT/settings.json")? == text
+
+            save_settings(ROOT, domain.Settings { thinking: true })?
+            assert std.sys.Fs.read_text("$ROOT/settings.unreadable-1.json")? == text
+            let after = load(ROOT)
+            assert after.settings.thinking
+            assert after.skipped == 0
+        }
+    }
+}
+
+test "a second damaged settings file doesn't replace the first one kept" {
+    provide { std.sys.MemFs } {
+        put("$ROOT/settings.json", "first")?
+        save_settings(ROOT, domain.Settings {})?
+        put("$ROOT/settings.json", "second")?
+        save_settings(ROOT, domain.Settings {})?
+        assert names(ROOT)? == "settings.json settings.unreadable-1.json settings.unreadable-2.json"
+        assert std.sys.Fs.read_text("$ROOT/settings.unreadable-1.json")? == "first"
+        assert std.sys.Fs.read_text("$ROOT/settings.unreadable-2.json")? == "second"
+    }
+}
+
+test "saving over a damaged chat keeps the damaged file too" {
+    provide { std.sys.MemFs } {
+        put("$ROOT/chats/5.json", "half a ch")?
+        save_conversation(ROOT, chat(5, 5, "new"))?
+        assert std.sys.Fs.read_text("$ROOT/chats/5.unreadable-1.json")? == "half a ch"
+        let l = load(ROOT)
+        assert ids(l) == [5]
+        assert l.skipped == 1
+    }
+}
+
+test "files from before a field was added still load" {
+    provide { std.sys.MemFs } {
+        put("$ROOT/settings.json", r#"{"version":1,"data":{"thinking":true}}"#)?
+        put("$ROOT/chats/5.json", r#"{"version":1,"data":{"id":5,"title":"t","updated_ms":1,"added_later":[1]}}"#)?
+        let l = load(ROOT)
+        assert l.skipped == 0
+        assert l.settings == domain.Settings { thinking: true }
+        assert l.conversations == [domain.Conversation { id: 5, title: "t", updated_ms: 1 }]
+    }
+}
+
+test "a chat whose id is not its file name is skipped" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home")?
+        save_conversation(ROOT, chat(5, 5, "hi"))?
+        let text = std.sys.Fs.read_text("$ROOT/chats/5.json")?
+        put("$ROOT/chats/6.json", text)?
+        put("$ROOT/chats/5 copy.json", text)?
+        put("$ROOT/chats/05.json", text)?
+        let l = load(ROOT)
+        assert ids(l) == [5]
+        assert l.skipped == 3
+    }
+}
+
+test "files that were never chats are not counted" {
+    provide { std.sys.MemFs } {
+        put("$ROOT/chats/.DS_Store", "x")?
+        put("$ROOT/chats/notes.txt", "x")?
+        put("$ROOT/engine.log", "x")?
+        assert load(ROOT).skipped == 0
+    }
+}
+
+test "chats come back newest first" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home")?
+        for c in [chat(1, 50, ""), chat(2, 900, ""), chat(3, 7, ""), chat(4, 50, ""), chat(10, 51, "")] {
+            save_conversation(ROOT, c)?
+        }
+        assert ids(load(ROOT)) == [2, 10, 4, 1, 3]
+    }
+}
+
+test "deleting a chat removes that file and nothing else" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home")?
+        save_settings(ROOT, domain.Settings {})?
+        for id in [1u64, 12, 123] { save_conversation(ROOT, chat(id, id, ""))? }
+        put("$ROOT/chats/12.unreadable-1.json", "kept")?
+        delete_conversation(ROOT, 12)?
+        assert names("$ROOT/chats")? == "1.json 12.unreadable-1.json 123.json"
+        assert names(ROOT)? == "chats settings.json"
+        delete_conversation(ROOT, 12)?
+        assert ids(load(ROOT)) == [123, 1]
+    }
+}
+
+test "deleting from an empty disk is fine" {
+    provide { std.sys.MemFs } {
+        delete_conversation(ROOT, 1)?
+        assert !std.sys.Fs.exists(ROOT)?
+    }
+}
+
+/// Where a save breaks off.
+@derive(Copy, Eq, Show)
+priv enum Step { Open, Write, Flush, Rename }
+
+/// A disk that fails at one step, the way a full one does: half of a write lands first.
+priv layer FailingFs(at: Step): std.sys.Fs needs { std.sys.Fs } {
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        if at == Step.Open { fail std.sys.io_of(std.os.ENOSPC, "disk") }
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if at == Step.Write {
+            std.sys.Fs.write_all(fd, bytes[0..bytes.len() / 2])?
+            fail std.sys.io_of(std.os.ENOSPC, "disk")
+        }
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        if at == Step.Flush { fail std.sys.io_of(std.os.ENOSPC, "disk") }
+        std.sys.Fs.sync(fd, how)?
+    }
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        if at == Step.Rename { fail std.sys.io_of(std.os.EIO, "disk") }
+        std.sys.Fs.rename_os(from, to)?
+    }
+    ..
+}
+
+priv fn check_failed_save(root: str, at: Step) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let old = chat(1, 1, "the old text")
+    save_conversation(root, old)?
+    save_settings(root, domain.Settings { context_tokens: 77 })?
+    provide { FailingFs(at) } {
+        assert (try save_conversation(root, chat(1, 2, "the new text"))) is .Err(_)
+        assert (try save_conversation(root, chat(2, 2, "another chat"))) is .Err(_)
+        assert (try save_settings(root, domain.Settings {})) is .Err(_)
+    }
+    assert names(root)? == "chats settings.json"
+    assert names("$root/chats")? == "1.json"
+    let l = load(root)
+    assert l.skipped == 0
+    assert l.conversations == [old]
+    assert l.settings.context_tokens == 77
+
+    save_conversation(root, chat(1, 2, "the new text"))?
+    assert load(root).conversations == [chat(1, 2, "the new text")]
+}
+
+test "a failed save reports it, keeps the old file and cleans up" {
+    for at in [Step.Open, Step.Write, Step.Flush, Step.Rename] {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/home")?
+            check_failed_save(ROOT, at)?
+        }
+    }
+}
+
+test "a failed save keeps damaged settings" {
+    for at in [Step.Open, Step.Write, Step.Flush, Step.Rename] {
+        provide { std.sys.MemFs } {
+            put("$ROOT/settings.json", "damaged")?
+            provide { FailingFs(at) } {
+                assert (try save_settings(ROOT, domain.Settings {})) is .Err(_)
+            }
+            let kept = try { std.sys.Fs.read_text("$ROOT/settings.json")? } catch {
+                std.sys.IoError { .. } => std.sys.Fs.read_text("$ROOT/settings.unreadable-1.json")?
+                _ => ?
+            }
+            assert kept == "damaged"
+        }
+    }
+}
+
+test "settings that can't be read are counted, and saving doesn't replace them" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("$ROOT/settings.json")?
+        assert load(ROOT).skipped == 1
+        assert (try save_settings(ROOT, domain.Settings {})) is .Err(_)
+        assert names(ROOT)? == "settings.json"
+    }
+}
+
+/// Saves over what is there, with the power cut before and after every step.
+priv layer PowerCut(settings_before: str): std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        std.sys.Fs.make_dir_all("$ROOT/chats")?
+        for dir in ["/", "/home", ROOT] { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))? }
+        save_conversation(ROOT, chat(1, 1, "old"))?
+        std.sys.Fs.write_durable("$ROOT/settings.json", settings_before, .Stable)?
+    }
+    fn run() fails { std.sys.IoError } {
+        save_conversation(ROOT, chat(1, 2, "new"))?
+        save_settings(ROOT, domain.Settings { context_tokens: 2 })?
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let l = load(ROOT)
+        let chat_whole = l.conversations == [chat(1, 1, "old")] || l.conversations == [chat(1, 2, "new")]
+        let kept = "$ROOT/settings.unreadable-1.json"
+        let before = std.sys.Fs.read_text(if std.sys.Fs.exists(kept)? { kept } else { "$ROOT/settings.json" }) ?? ""
+        let replaced = settings_before != "damaged" && l.settings.context_tokens == 2
+        chat_whole && (before == settings_before || replaced)
+    }
+}
+
+test "a power cut at any moment leaves the old file or the new one, and never loses damaged settings" {
+    for settings_before in [saved_text(std.json.encode(domain.Settings { context_tokens: 1 })), "damaged"] {
+        provide { std.sim.SimDisk, std.sys.SimFs, PowerCut(settings_before.clone()) } {
+            let sweep = std.sim.sim_fs_cut_sweep()?
+            assert sweep.baseline()
+            assert sweep.first_bad() == (0, false)
+            assert sweep.passed()
+            assert sweep.edges() > 8
+        }
+    }
+}
+
+test "a temporary file left by a crash doesn't block saving and is gone once the app opens" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home")?
+        save_conversation(ROOT, chat(1, 1, "old"))?
+        // What a crash between writing and renaming leaves behind.
+        let (left, fd) = std.sys.AtomicFile.create("$ROOT/chats/1.json", 0o600)?.into_parts()
+        std.sys.Fs.close_quiet(move fd)
+        std.sys.write_text(left.to_str()?, "half a ch")?
+        let name = std.path.file_name(left.to_str()?)?
+        assert names("$ROOT/chats")?.contains(name)
+
+        let l = load(ROOT)
+        assert ids(l) == [1]
+        assert l.skipped == 0
+        assert names("$ROOT/chats")? == "1.json"
+        save_conversation(ROOT, chat(1, 2, "new"))?
+        assert load(ROOT).conversations == [chat(1, 2, "new")]
+    }
+}
+
+priv fn mode(path: str) -> u16 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat(path)?.mode & 0o777
+}
+
+test "on a real disk, folders are 0700 and files 0600" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("store")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.join(".stapes")?
+        let c = chat(1, 1, "hello 🌊")
+        save_conversation(root, c)?
+        save_settings(root, domain.Settings { thinking: true })?
+        for dir in [root.clone(), "$root/chats"] { assert mode(dir)? == 0o700 }
+        for file in ["$root/settings.json", "$root/chats/1.json"] { assert mode(file)? == 0o600 }
+
+        // Again, over the files that are there now.
+        save_conversation(root, chat(1, 2, "again"))?
+        save_settings(root, domain.Settings {})?
+        for file in ["$root/settings.json", "$root/chats/1.json"] { assert mode(file)? == 0o600 }
+
+        let l = load(root)
+        assert l.conversations == [chat(1, 2, "again")]
+        assert l.settings == domain.Settings {}
+        assert l.skipped == 0
+        delete_conversation(root, 1)?
+        delete_conversation(root, 1)?
+        assert names("$root/chats")? == ""
+    }
+}
+
+test "on a real disk, a failed save keeps the old file and cleans up" {
+    provide { std.sys.Host } {
+        for at in [Step.Open, Step.Write, Step.Flush, Step.Rename] {
+            let tmp = std.test.TempDir.with_prefix("store")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            check_failed_save(tmp.join(".stapes")?, at)?
+        }
+    }
+}
+
+test "on a real disk, a folder that can't be written to is an error" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("store")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.join(".stapes")?
+        std.sys.Fs.create_dir_mode(root, 0o500)?
+        assert (try save_settings(root, domain.Settings {})) is .Err(_)
+        assert (try save_conversation(root, chat(1, 1, ""))) is .Err(_)
+        assert names(root)? == ""
+        assert load(root).skipped == 0
+    }
+}
+
+test "opening the app clears what a crash during a save left behind, and nothing else" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home")?
+        save_conversation(ROOT, chat(7, 1, "kept"))?
+        let dir = chats_dir(ROOT)
+        put(std.path.join(dir, ".7.json.blood-tmp-1"), "a private half-saved chat")?
+        put(std.path.join(dir, ".8.json.blood-tmp-22"), "a chat whose first save crashed")?
+        put(std.path.join(ROOT, ".settings.json.blood-tmp-3"), "{")?
+        put(std.path.join(dir, ".DS_Store"), "x")?
+        put(std.path.join(dir, ".mine.json.blood-tmp-1"), "x")?
+        put(std.path.join(dir, "notes.txt"), "x")?
+        let l = load(ROOT)
+        assert ids(l) == [7]
+        assert l.skipped == 0
+        assert names(dir)? == ".DS_Store .mine.json.blood-tmp-1 7.json notes.txt"
+        assert names(ROOT)? == "chats"
+    }
+}
+
+test "a chat file with another chat's id is set aside, not replaced" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home")?
+        save_conversation(ROOT, chat(5, 1, "five"))?
+        let dir = chats_dir(ROOT)
+        let five = std.sys.Fs.read_text(std.path.join(dir, "5.json"))?
+        put(std.path.join(dir, "6.json"), five)?
+        assert load(ROOT).skipped == 1
+        save_conversation(ROOT, chat(6, 2, "six"))?
+        assert std.sys.Fs.read_text(std.path.join(dir, "6.unreadable-1.json"))? == five
+        assert load(ROOT).conversations.len() == 2
+    }
+}
+
+test "a file far too big to be a chat is skipped without reading it" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home")?
+        let whole = saved_text(std.json.encode(chat(9, 1, "hi")))
+        put(std.path.join(chats_dir(ROOT), "9.json"), "$whole${" ".repeat(FILE_MAX)}")?
+        let l = load(ROOT)
+        assert l.skipped == 1 && l.conversations.is_empty()
+    }
+}

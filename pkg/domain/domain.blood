@@ -1,0 +1,75 @@
+/// Shared data types for Stapes. This file is the contract between packages: `wire`, `library`,
+/// `store`, `engine` and `view` depend on it and never on each other.
+namespace domain
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Role { User, Assistant }
+
+/// One turn in a conversation. `reasoning` holds a model's thinking text, kept apart from `text`.
+@derive(Eq, Show, std.Json)
+pub struct ChatMessage {
+    pub role: domain.Role
+    pub text: str
+    pub reasoning: str = ""
+    /// Reply tokens and wall time, used for the tokens-per-second label. Zero on user turns.
+    pub tokens: u64 = 0u64
+    pub first_token_ms: u64 = 0u64
+    pub total_ms: u64 = 0u64
+    /// True when the user pressed Stop, so the text is incomplete.
+    pub stopped: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Conversation {
+    /// Creation time in Unix milliseconds. Also the file name on disk.
+    pub id: u64
+    pub title: str
+    pub updated_ms: u64
+    pub model_path: str = ""
+    pub messages: Vec<domain.ChatMessage> = []
+}
+
+/// Whether the engine can load a model file, and why not when it can't.
+@derive(Eq, Show)
+pub enum Support {
+    Ready
+    Unsupported { reason: str }
+}
+
+@derive(Eq, Show)
+pub struct ModelInfo {
+    pub path: str
+    /// Human name, such as "Qwen3 0.6B".
+    pub name: str
+    /// GGUF `general.architecture`, such as "qwen3".
+    pub arch: str
+    /// Weight format label, such as "Q4_K_M".
+    pub quant: str
+    pub size_bytes: u64
+    pub context_len: u64
+    pub support: domain.Support
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Settings {
+    pub extra_model_dirs: Vec<str> = []
+    pub last_model_path: str = ""
+    pub context_tokens: u64 = 8192u64
+    pub max_reply_tokens: u64 = 1024u64
+    pub thinking: bool = false
+}
+
+@derive(Eq, Show)
+pub enum EngineStatus {
+    Stopped
+    Starting
+    Ready { port: u16 }
+    Failed { message: str }
+}
+
+/// Reply speed in tenths of a token per second, or 0 when there is nothing to measure.
+/// The first token is prompt processing, so only the tokens after it count.
+pub fn ChatMessage.tokens_per_sec_x10(m: domain.ChatMessage) -> u64 {
+    if m.tokens < 2u64 || m.total_ms <= m.first_token_ms { return 0u64 }
+    (m.tokens - 1u64) * 10000u64 / (m.total_ms - m.first_token_ms)
+}

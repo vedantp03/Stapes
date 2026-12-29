@@ -1,0 +1,68 @@
+namespace view
+
+/// Draws the whole window.
+pub fn draw(s: view.State, mut v: ui.View<view.Msg>) {
+    let bg = v.style(ui.Style { bg: .Some(c_bg()), clip_children: true })
+    let l = look(mut v)
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: bg }) { mut v =>
+        v.row("window", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            draw_sidebar(s, l, mut v)
+            let edge = v.style(ui.Style { bg: .Some(ink(0x2A282C)) })
+            v.rect("edge", ui.Box { w: .Fixed(1.0), h: .Fill, style: edge })
+            draw_main(s, l, mut v)
+        }
+        match s.sheet {
+            .None => ()
+            .Models => draw_models(s, l, mut v)
+            .Server => draw_server(s, l, mut v)
+        }
+        v.key(.Char { ch: 'n' }, ui.Mods { cmd: true }, .NewChat)
+        if s.confirm_delete is .Some(_) { v.key(.Escape, ui.Mods {}, .CancelDelete) } else if s.replying { v.key(.Escape, ui.Mods {}, .Stop) }
+    }
+}
+
+/// The chat on screen, or nothing for the empty new chat.
+priv fn open_chat(s: view.State) -> Option<u64> {
+    if s.selected is .Some(i) && i < s.conversations.len() && s.conversations[i].messages.len() > 0 { .Some(i) } else { .None }
+}
+
+priv fn draw_main(s: view.State, l: Look, mut v: ui.View<view.Msg>) {
+    let width = std.num.max<f32>(v.width() - SIDEBAR_W - 1.0, 320.0)
+    let column = std.num.min<f32>(COLUMN_W, width - 2.0 * 28.0)
+    let note = wrap_notice(mut v, s.notice, column)
+    let height = std.num.max<f32>(v.height() - FIELD_H - COMPOSER_PAD - COMPOSER_GAP - notice_height(note), 60.0)
+    v.col("main", ui.Box { w: .Fixed(width), h: .Fill, gap: COMPOSER_GAP }) { mut v =>
+        if open_chat(s) is .Some(i) { draw_transcript(s, s.conversations[i], mut v, width, height) } else { draw_welcome(s, l, mut v, height) }
+        draw_composer(s, note, l, mut v, column)
+    }
+}
+
+/// What the main area says before the first message.
+priv fn draw_welcome(s: view.State, l: Look, mut v: ui.View<view.Msg>, height: f32) {
+    let big = type_style(mut v, 22.0, ui.FACE_SEMIBOLD, c_text())
+    let ready = count_ready(s)
+    v.col("welcome", ui.Box { w: .Fill, h: .Fixed(height), align: .Center, justify: .Center, gap: 7.0 }) { mut v =>
+        icon(mut v, "icon", "ear", 30.0, c_rose())
+        v.spacer("gap", .Fixed(1.0), .Fixed(6.0))
+        if s.models.len() == 0 {
+            v.text_box("head", "Add a model to start", .Hug, .Hug, big)
+            v.text_box("one", "Put a GGUF file in ~/.stapes/models, or download one in LM Studio.", .Hug, .Hug, l.muted)
+            v.text_box("two", "Stapes looks in both places. Llama and Qwen3 models work.", .Hug, .Hug, l.muted)
+            v.spacer("gap2", .Fixed(1.0), .Fixed(9.0))
+            button(mut v, "rescan", "arrow.clockwise", "Look again", .Outline, 32.0, true, .RescanModels)
+        } else if ready == 0 {
+            v.text_box("head", "None of your models can run here yet", .Hug, .Hug, big)
+            v.text_box("one", "Stapes runs Llama and Qwen3 models in the GGUF format.", .Hug, .Hug, l.muted)
+            v.spacer("gap2", .Fixed(1.0), .Fixed(9.0))
+            button(mut v, "models", "", "See why", .Outline, 32.0, true, .OpenSheet { sheet: .Models })
+        } else if chosen_model(s) is .None {
+            v.text_box("head", "Choose a model", .Hug, .Hug, big)
+            v.text_box("one", "It runs on this Mac, and so do your chats.", .Hug, .Hug, l.muted)
+            v.spacer("gap2", .Fixed(1.0), .Fixed(9.0))
+            button(mut v, "models", "", "Show models", .Primary, 32.0, true, .OpenSheet { sheet: .Models })
+        } else {
+            v.text_box("head", "What would you like to ask?", .Hug, .Hug, big)
+            v.text_box("one", "The model runs on this Mac. Your messages never leave it.", .Hug, .Hug, l.muted)
+        }
+    }
+}

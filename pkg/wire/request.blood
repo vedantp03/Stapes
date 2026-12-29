@@ -1,0 +1,47 @@
+/// Requests to the engine, as the exact bytes to put on the socket.
+namespace wire
+
+@derive(Copy)
+pub struct ChatOptions { pub max_tokens: u64, pub thinking: bool }
+
+/// A streaming chat request. Only roles and text are sent: a model's old `reasoning` never goes
+/// back to it.
+pub fn chat_request(port: u16, messages: [domain.ChatMessage], opts: wire.ChatOptions) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    body.push_str("{\"model\":\"local\",\"stream\":true,\"stream_options\":{\"include_usage\":true}")
+    body.push_str(",\"max_tokens\":${opts.max_tokens}")
+    body.push_str(",\"chat_template_kwargs\":{\"enable_thinking\":${opts.thinking}},\"messages\":[")
+    for i in 0..messages.len() {
+        if i > 0 { body.push_byte(',') }
+        body.push_str("{\"role\":\"${role_name(messages[i].role)}\",\"content\":")
+        std.json.push_str(mut body, messages[i].text)
+        body.push_byte('}')
+    }
+    body.push_str("]}")
+
+    let request = head("POST /v1/chat/completions", port)
+    request.push_str("Content-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n")
+    request.push_bytes(body)
+    request
+}
+
+/// Asks whether the engine has loaded its model. A ready engine decodes to `Status { 200 }`, `Done`.
+pub fn health_request(port: u16) -> std.bytes.Bytes {
+    let request = head("GET /health", port)
+    request.push_str("\r\n")
+    request
+}
+
+/// The request line and the headers every request has, without the blank line that ends them.
+priv fn head(route: str, port: u16) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("$route HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n")
+    out
+}
+
+priv fn role_name(role: domain.Role) -> str {
+    match role {
+        .User => "user"
+        .Assistant => "assistant"
+    }
+}

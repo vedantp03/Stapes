@@ -1,0 +1,288 @@
+/// Lays a conversation out as rows of known height. Nothing here draws.
+namespace view
+
+priv const BODY_LINE: f32 = 24.0
+priv const CODE_PT: f32 = 13.0
+priv const CODE_LINE: f32 = 19.0
+priv const CODE_HEAD: f32 = 34.0
+priv const CODE_PAD: f32 = 14.0
+priv const CELL_PT: f32 = 14.0
+priv const CELL_LINE: f32 = 21.0
+priv const CELL_PAD: f32 = 12.0
+priv const THOUGHT_PT: f32 = 13.5
+priv const THOUGHT_LINE: f32 = 21.0
+priv const THOUGHT_HEAD: f32 = 26.0
+priv const BUBBLE_X: f32 = 15.0
+priv const BUBBLE_Y: f32 = 9.0
+priv const FOOT_H: f32 = 28.0
+priv const LIST_STEP: f32 = 26.0
+priv const QUOTE_STEP: f32 = 16.0
+/// Lines of reasoning shown while it is being written, and after.
+priv const THOUGHTS_LIVE: u64 = 6
+priv const THOUGHTS_DONE: u64 = 3
+
+@derive(Eq, Show)
+priv struct Cell { rich: Rich, lines: Vec<Line> }
+
+@derive(Eq, Show)
+priv struct TableRow { cells: Vec<Cell>, h: f32 }
+
+@derive(Eq, Show)
+priv enum Piece {
+    Prose { rich: Rich, lines: Vec<Line>, pt: f32, line_h: f32, marker: str, depth: u64, quotes: u64, rtl: bool }
+    Code { lang: str, text: str, shown: str, lines: Vec<Line>, depth: u64, quotes: u64 }
+    Table { rows: Vec<TableRow>, widths: Vec<f32> }
+    Rule
+    /// The user's words, in a bubble `w` points wide.
+    Bubble { text: str, lines: Vec<Line>, w: f32, rtl: bool }
+    /// The model's reasoning. `hidden` lines are left out, before the shown ones while it is live.
+    Thoughts { text: str, lines: Vec<Line>, live: bool, open: bool, hidden: u64, rtl: bool }
+    /// Under a finished reply: its numbers, and Copy.
+    Foot { facts: str, copy: str }
+    /// The reply is on its way.
+    Working { label: str }
+    /// A reply that ended without a word.
+    Nothing { label: str }
+}
+
+/// One row of the transcript. `h` includes the `gap` above it.
+@derive(Eq, Show)
+priv struct Row {
+    message: u64
+    /// Place within the message, which with `message` names the row across frames.
+    part: u64
+    gap: f32
+    h: f32
+    piece: Piece
+}
+
+/// What laying out a message needs to know besides the message.
+@derive(Copy)
+priv struct Setting {
+    chat: u64
+    width: f32
+    /// The message being written, if it is in this chat.
+    live: Option<u64>
+    /// The engine is still loading its model, so the live reply has to wait.
+    loading: bool
+    open: Option<view.Spot>
+}
+
+/// Collects one message's rows.
+priv struct Stack { message: u64, rows: Vec<Row> = [], h: f32 = 0.0 }
+
+priv fn push_row(mut st: Stack, gap: f32, h: f32, move piece: Piece) {
+    st.h += gap + h
+    st.rows.push(Row { message: st.message, part: st.rows.len(), gap, h: gap + h, piece: move piece })
+}
+
+priv fn height_of(lines: Vec<Line>, line_h: f32) -> f32 { lines.len().to_f32() * line_h }
+
+priv fn widest(lines: Vec<Line>) -> f32 {
+    let w: f32 = 0.0
+    for l in lines { w = std.num.max<f32>(w, l.w) }
+    w
+}
+
+priv fn lay_message(mut w: Widths, mut v: ui.View<view.Msg>, m: domain.ChatMessage, message: u64, set: Setting) -> Stack {
+    let st = Stack { message }
+    // The space between turns. A reply sits closer to its question than to the next one.
+    let gap: f32 = if message == 0 { 28.0 } else if m.role is .User { 34.0 } else { 22.0 }
+    if m.role is .User { lay_bubble(mut w, mut v, m.text, gap, set, mut st) } else { lay_reply(mut w, mut v, m, gap, set, mut st) }
+    st
+}
+
+priv fn lay_bubble(mut w: Widths, mut v: ui.View<view.Msg>, said: str, gap: f32, set: Setting, mut st: Stack) {
+    let text = ""
+    push_clean(mut text, said)
+    learn(mut w, mut v, text)
+    let most = std.num.min<f32>(set.width * 0.82, 580.0) - 2.0 * BUBBLE_X
+    let lines = wrap(w, text, [], BASE_PT, most)
+    // Rounded up with a point to spare, so shaping differences never push a word out of the bubble.
+    let bubble_w = std.num.min<f32>(widest(lines), most).ceil() + 1.0 + 2.0 * BUBBLE_X
+    let h = height_of(lines, BODY_LINE) + 2.0 * BUBBLE_Y
+    let rtl = is_rtl(text)
+    push_row(mut st, gap, h, .Bubble { text: move text, lines: move lines, w: bubble_w, rtl })
+}
+
+priv fn lay_reply(mut w: Widths, mut v: ui.View<view.Msg>, m: domain.ChatMessage, gap: f32, set: Setting, mut st: Stack) {
+    let live = set.live == .Some(st.message)
+    let has_text = !std.text.trim_view(m.text).is_empty()
+    let above = gap
+    if !std.text.trim_view(m.reasoning).is_empty() {
+        lay_thoughts(mut w, mut v, m.reasoning, above, live && !has_text, set, mut st)
+        above = 14.0
+    }
+    if has_text {
+        // Only unfinished text needs its open marks closed.
+        let blocks = if live || m.stopped { parse_reply(settle(m.text)) } else { parse_reply(m.text) }
+        for p in blocks {
+            lay_block(mut w, mut v, p, above, set.width, mut st)
+            above = 0.0
+        }
+    }
+    if live {
+        // Reasoning that is being written carries its own sign of life.
+        if st.rows.len() > 0 && !has_text { return }
+        let label = if set.loading { "Loading the model" } else if has_text { "Writing" } else { "Reading your message" }
+        push_row(mut st, if above > 0.0 { above } else { 10.0 }, FOOT_H, .Working { label })
+        return
+    }
+    if !has_text {
+        push_row(mut st, above, BODY_LINE, .Nothing { label: if m.stopped { "Stopped before it answered" } else { "The model answered with nothing" } })
+        return
+    }
+    push_row(mut st, 8.0, FOOT_H, .Foot { facts: facts_of(m), copy: m.text.clone() })
+}
+
+/// "24.3 tokens per second, first after 0.4 s", as far as it is known.
+priv fn facts_of(m: domain.ChatMessage) -> str {
+    let out = ""
+    let speed = m.tokens_per_sec_x10()
+    if speed > 0 { out.push("${speed / 10}.${speed % 10} tokens per second") }
+    if m.first_token_ms > 0 {
+        if !out.is_empty() { out.push("  \u{00B7}  ") }
+        out.push("first token after ${seconds(m.first_token_ms)}")
+    }
+    if m.stopped {
+        if !out.is_empty() { out.push("  \u{00B7}  ") }
+        out.push(if out.is_empty() { "Stopped" } else { "stopped" })
+    }
+    out
+}
+
+priv fn seconds(ms: u64) -> str {
+    if ms < 1000 { return "$ms ms" }
+    if ms < 100_000 { return "${ms / 1000}.${ms % 1000 / 100} s" }
+    "${ms / 1000} s"
+}
+
+priv fn lay_thoughts(mut w: Widths, mut v: ui.View<view.Msg>, said: str, gap: f32, live: bool, set: Setting, mut st: Stack) {
+    let clean = ""
+    push_clean(mut clean, said)
+    let text = std.text.trim(squeeze(clean))
+    learn(mut w, mut v, text)
+    let lines = wrap(w, text, [], THOUGHT_PT, set.width - 18.0)
+    let open = set.open == .Some(view.Spot { chat: set.chat, message: st.message })
+    let total = lines.len()
+    let most = if live { THOUGHTS_LIVE } else { THOUGHTS_DONE }
+    let hidden = if open && !live { 0 } else { total.saturating_sub(most) }
+    // One hidden line isn't worth a button.
+    if !live && hidden == 1 { hidden = 0 }
+    if live {
+        let last: Vec<Line> = []
+        for i in hidden..total { last.push(lines[i].clone()) }
+        lines = move last
+    } else {
+        lines = first_lines(move lines, text, total - hidden)
+    }
+    let h = THOUGHT_HEAD + height_of(lines, THOUGHT_LINE)
+    let rtl = is_rtl(text)
+    push_row(mut st, gap, h, .Thoughts { text: move text, lines: move lines, live, open: open && total > THOUGHTS_DONE + 1, hidden, rtl })
+}
+
+/// Runs of blank lines become a single line break, so dimmed reasoning stays compact.
+priv fn squeeze(text: str) -> str {
+    let out = ""
+    let last_break = false
+    let run: u64 = 0
+    for i in 0..text.len() {
+        let is_break = text.byte(i) == '\n'
+        if is_break && last_break {
+            out.push(text[run..i])
+            run = i + 1
+        }
+        last_break = is_break
+    }
+    out.push(text[run..text.len()])
+    out
+}
+
+/// Heading sizes: point size and line height for levels 1, 2 and the rest.
+priv fn heading_size(level: u64) -> (f32, f32) {
+    if level == 1 { (21.0, 30.0) } else if level == 2 { (18.0, 27.0) } else { (BASE_PT, BODY_LINE) }
+}
+
+priv fn indent_of(depth: u64, quotes: u64) -> f32 { depth.to_f32() * LIST_STEP + quotes.to_f32() * QUOTE_STEP }
+
+priv fn lay_block(mut w: Widths, mut v: ui.View<view.Msg>, p: Placed, above: f32, width: f32, mut st: Stack) {
+    let gap = above + p.gap
+    let room = width - indent_of(p.depth, p.quotes)
+    match p.block {
+        .Prose { rich, level, marker } => {
+            learn(mut w, mut v, rich.text)
+            let (pt, line_h) = if level == 0 { (BASE_PT, BODY_LINE) } else { heading_size(level) }
+            let lines = wrap(w, rich.text, rich.spans, pt, room)
+            let h = height_of(lines, line_h)
+            push_row(mut st, gap, h, .Prose {
+                rich: rich.clone(), lines: move lines, pt, line_h, marker: marker.clone(), depth: p.depth, quotes: p.quotes, rtl: is_rtl(rich.text)
+            })
+        }
+        .Code { lang, text } => {
+            let shown = code_shown(text)
+            learn(mut w, mut v, shown)
+            let all = [Span { from: 0, to: shown.len(), face: .Mono }]
+            let lines = wrap(w, shown, all, CODE_PT, room - 2.0 * CODE_PAD)
+            let h = CODE_HEAD + height_of(lines, CODE_LINE) + CODE_PAD
+            push_row(mut st, gap, h, .Code { lang: lang.clone(), text: text.clone(), shown: move shown, lines: move lines, depth: p.depth, quotes: p.quotes })
+        }
+        .Table { rows, cols } => lay_table(mut w, mut v, rows, cols, gap, width, mut st)
+        .Rule => push_row(mut st, gap, 1.0, .Rule)
+    }
+}
+
+priv fn lay_table(mut w: Widths, mut v: ui.View<view.Msg>, rows: Vec<Vec<Rich>>, cols: u64, gap: f32, width: f32, mut st: Stack) {
+    if cols == 0 { return }
+    let natural: Vec<f32> = []
+    for _c in 0..cols { natural.push(0.0) }
+    for row in rows {
+        for c in 0..cols {
+            learn(mut w, mut v, row[c].text)
+            let one = wrap(w, row[c].text, row[c].spans, CELL_PT, 100_000.0)
+            natural[c] = std.num.max<f32>(natural[c], widest(one).ceil() + 1.0 + 2.0 * CELL_PAD)
+        }
+    }
+    let widths = fit_columns(natural, width)
+    let out: Vec<TableRow> = []
+    let h: f32 = 0.0
+    for row in rows {
+        let cells: Vec<Cell> = []
+        let tallest: u64 = 1
+        for c in 0..cols {
+            let lines = wrap(w, row[c].text, row[c].spans, CELL_PT, widths[c] - 2.0 * CELL_PAD)
+            tallest = std.num.max<u64>(tallest, lines.len())
+            cells.push(Cell { rich: row[c].clone(), lines: move lines })
+        }
+        let row_h = tallest.to_f32() * CELL_LINE + 15.0
+        h += row_h
+        out.push(TableRow { cells: move cells, h: row_h })
+    }
+    push_row(mut st, gap, h, .Table { rows: move out, widths: move widths })
+}
+
+/// Column widths that fit `width`: narrow columns keep what they need, wide ones share the rest.
+priv fn fit_columns(natural: Vec<f32>, width: f32) -> Vec<f32> {
+    let out = natural.clone()
+    let total: f32 = 0.0
+    for n in natural { total += n }
+    if total <= width { return out }
+    let left = width
+    let open = natural.len()
+    let settled: Vec<bool> = []
+    for _n in natural { settled.push(false) }
+    let moved = true
+    while moved && open > 0 {
+        moved = false
+        let share = left / open.to_f32()
+        for i in 0..natural.len() {
+            if !settled[i] && natural[i] <= share {
+                settled[i] = true
+                left -= natural[i]
+                open -= 1
+                moved = true
+            }
+        }
+    }
+    for i in 0..natural.len() { if !settled[i] { out[i] = (left / open.to_f32()).floor() } }
+    out
+}

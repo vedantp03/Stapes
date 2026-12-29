@@ -1,0 +1,262 @@
+namespace app
+
+priv fn model_file(name: str, ok: bool) -> domain.ModelInfo {
+    let support: domain.Support = if ok { .Ready } else { .Unsupported { reason: "no" } }
+    domain.ModelInfo { path: "/m/${name}.gguf", name: name.clone(), arch: "qwen3", quant: "Q4_K_M", size_bytes: 1u64, context_len: 4096u64, support }
+}
+
+/// Two usable models and one the engine can't load, with the first one running.
+priv fn ready() -> app.Model {
+    let m = app.Model {}
+    m.ui.models = [model_file("a", true), model_file("b", true), model_file("c", false)]
+    m.ui.model = .Some(0u64)
+    m.ui.engine = .Ready { port: 9000u16 }
+    m
+}
+
+priv fn say(mut m: app.Model, text: str, now: u64) {
+    m.ui.composer.set(text)
+    app.update(mut m, .Send, now)
+}
+
+/// Names of the effects so far, in order, then forgets them.
+priv fn effects(mut m: app.Model) -> str {
+    let names: Vec<str> = []
+    for e in m.effects {
+        names.push(match e {
+            .StartEngine { model_path } => "start ${model_path}"
+            .StopEngine => "stop"
+            .Ask { conversation } => "ask ${conversation.messages.len()}"
+            .HangUp => "hangup"
+            .SaveConversation { conversation } => "save ${conversation.messages.len()}"
+            .DeleteConversation { id } => "delete ${id}"
+            .SaveSettings => "settings"
+            .Rescan => "rescan"
+            .Copy { text } => "copy ${text}"
+            .Quit => "quit"
+        })
+    }
+    m.effects.clear()
+    std.text.join(names, ", ")
+}
+
+test "a question is saved, asked and answered" {
+    let m = ready()
+    say(mut m, "  hello  ", 1000u64)
+    assert effects(mut m) == "save 1, ask 1"
+    assert m.ui.composer.value == "" && m.ui.replying
+    app.reply_event(mut m, .Text { text: "Hi" }, 1200u64)
+    app.reply_event(mut m, .Text { text: " there" }, 1300u64)
+    app.reply_event(mut m, .Usage { completion_tokens: 11u64 }, 2200u64)
+    app.reply_event(mut m, .Done { reason: "stop" }, 2200u64)
+    assert !m.ui.replying && effects(mut m) == "save 2"
+    let reply = m.ui.conversations[0].messages[1]
+    assert reply.text == "Hi there" && !reply.stopped
+    assert reply.first_token_ms == 200u64 && reply.total_ms == 1200u64
+    assert reply.tokens_per_sec_x10() == 100u64
+}
+
+test "blank text and a second Send are ignored" {
+    let m = ready()
+    say(mut m, "  \n ", 1u64)
+    assert m.ui.conversations.is_empty() && effects(mut m) == ""
+    say(mut m, "one", 2u64)
+    let _ = effects(mut m)
+    say(mut m, "two", 3u64)
+    assert effects(mut m) == "" && m.ui.composer.value == "two"
+}
+
+test "sending without a model opens the model list and keeps the text" {
+    let m = app.Model {}
+    say(mut m, "hello", 1u64)
+    assert m.ui.sheet == .Models && m.ui.composer.value == "hello" && !m.ui.notice.is_empty()
+    assert effects(mut m) == ""
+}
+
+test "a question sent while the model loads is asked once it is ready" {
+    let m = ready()
+    m.ui.engine = .Stopped
+    say(mut m, "hello", 1u64)
+    assert effects(mut m) == "save 1, start /m/a.gguf" && m.waiting
+    app.engine_ready(mut m, 9001u16, 500u64)
+    assert effects(mut m) == "ask 1" && !m.waiting && m.asked_ms == 500u64
+}
+
+test "stop keeps a partial reply and marks it" {
+    let m = ready()
+    say(mut m, "hello", 1u64)
+    app.reply_event(mut m, .Text { text: "Par" }, 5u64)
+    let _ = effects(mut m)
+    app.update(mut m, .Stop, 9u64)
+    assert effects(mut m) == "hangup, save 2"
+    assert m.ui.conversations[0].messages[1].stopped && m.ui.conversations[0].messages[1].text == "Par"
+    app.reply_event(mut m, .Text { text: "late" }, 10u64)
+    assert m.ui.conversations[0].messages[1].text == "Par"
+}
+
+test "stop before any text gives the question back" {
+    let m = ready()
+    say(mut m, "hello", 1u64)
+    let _ = effects(mut m)
+    app.update(mut m, .Stop, 2u64)
+    assert effects(mut m) == "hangup, delete 1"
+    assert m.ui.composer.value == "hello" && m.ui.conversations.is_empty() && m.ui.selected is .None
+}
+
+test "a failed reply says why and gives the question back" {
+    let m = ready()
+    say(mut m, "first", 1u64)
+    app.reply_event(mut m, .Text { text: "ok" }, 2u64)
+    app.reply_event(mut m, .Done { reason: "stop" }, 3u64)
+    say(mut m, "second", 4u64)
+    let _ = effects(mut m)
+    app.reply_event(mut m, .Failed { message: "prompt too long" }, 5u64)
+    assert m.ui.notice == "prompt too long" && m.ui.composer.value == "second"
+    assert m.ui.conversations[0].messages.len() == 2u64 && effects(mut m) == "save 2"
+}
+
+test "a crash during a reply keeps the text and shows the reason" {
+    let m = ready()
+    say(mut m, "hello", 1u64)
+    app.reply_event(mut m, .Text { text: "Par" }, 2u64)
+    let _ = effects(mut m)
+    app.engine_exited(mut m, "out of memory", 3u64)
+    assert m.ui.engine is .Failed { .. } && m.ui.notice == "out of memory" && !m.ui.replying
+    assert effects(mut m) == "hangup, save 2"
+}
+
+test "switching chats does not misplace the reply" {
+    let m = ready()
+    say(mut m, "old", 1u64)
+    app.reply_event(mut m, .Done { reason: "stop" }, 2u64)
+    say(mut m, "one", 10u64)
+    app.reply_event(mut m, .Text { text: "1" }, 11u64)
+    app.reply_event(mut m, .Done { reason: "stop" }, 12u64)
+    app.update(mut m, .NewChat, 13u64)
+    say(mut m, "two", 20u64)
+    app.update(mut m, .Select { index: 1u64 }, 21u64)
+    app.reply_event(mut m, .Text { text: "2" }, 22u64)
+    assert m.ui.conversations[0].messages[1].text == "2" && m.ui.conversations[1].messages[1].text == "1"
+}
+
+test "deleting the chat being written hangs up and removes only that chat" {
+    let m = ready()
+    say(mut m, "keep", 1u64)
+    app.reply_event(mut m, .Text { text: "k" }, 2u64)
+    app.reply_event(mut m, .Done { reason: "stop" }, 3u64)
+    app.update(mut m, .NewChat, 4u64)
+    say(mut m, "drop", 5u64)
+    let _ = effects(mut m)
+    app.update(mut m, .AskDelete { id: 5u64 }, 6u64)
+    assert effects(mut m) == "" && m.ui.conversations.len() == 2u64
+    app.update(mut m, .ConfirmDelete { id: 5u64 }, 7u64)
+    assert effects(mut m) == "hangup, delete 5"
+    assert m.ui.conversations.len() == 1u64 && m.ui.conversations[0].id == 1u64 && !m.ui.replying
+}
+
+test "deleting a chat above keeps the same chat selected" {
+    let m = ready()
+    m.ui.conversations = [
+        domain.Conversation { id: 3u64, title: "c", updated_ms: 3u64 }
+        domain.Conversation { id: 2u64, title: "b", updated_ms: 2u64 }
+    ]
+    m.ui.selected = .Some(1u64)
+    app.update(mut m, .ConfirmDelete { id: 3u64 }, 9u64)
+    assert m.ui.selected == .Some(0u64) && m.ui.conversations[0].id == 2u64
+}
+
+test "picking a model restarts the engine, except for the same or an unusable one" {
+    let m = ready()
+    app.update(mut m, .PickModel { index: 0u64 }, 1u64)
+    app.update(mut m, .PickModel { index: 2u64 }, 1u64)
+    app.update(mut m, .PickModel { index: 99u64 }, 1u64)
+    assert effects(mut m) == "" && m.ui.model == .Some(0u64)
+    app.update(mut m, .PickModel { index: 1u64 }, 1u64)
+    assert effects(mut m) == "settings, stop, start /m/b.gguf"
+    assert m.ui.engine is .Starting && m.settings.last_model_path == "/m/b.gguf"
+}
+
+test "changing model mid-reply keeps the partial text" {
+    let m = ready()
+    say(mut m, "hello", 1u64)
+    app.reply_event(mut m, .Text { text: "Par" }, 2u64)
+    let _ = effects(mut m)
+    app.update(mut m, .PickModel { index: 1u64 }, 3u64)
+    assert effects(mut m) == "settings, hangup, save 2, stop, start /m/b.gguf"
+}
+
+test "the thinking switch restarts a running engine only" {
+    let m = ready()
+    app.update(mut m, .ToggleThinking, 1u64)
+    assert m.settings.thinking && effects(mut m) == "settings, stop, start /m/a.gguf"
+    m.ui.engine = .Stopped
+    app.update(mut m, .ToggleThinking, 1u64)
+    assert !m.settings.thinking && effects(mut m) == "settings"
+}
+
+test "chats made in the same millisecond get different ids" {
+    let m = ready()
+    say(mut m, "one", 7u64)
+    app.reply_event(mut m, .Text { text: "1" }, 7u64)
+    app.reply_event(mut m, .Done { reason: "stop" }, 7u64)
+    app.update(mut m, .NewChat, 7u64)
+    say(mut m, "two", 7u64)
+    assert m.ui.conversations.len() == 2u64 && m.ui.conversations[0].id != m.ui.conversations[1].id
+}
+
+test "quitting mid-reply saves what was written" {
+    let m = ready()
+    say(mut m, "hello", 1u64)
+    app.reply_event(mut m, .Text { text: "Par" }, 2u64)
+    let _ = effects(mut m)
+    app.update(mut m, .Quit, 3u64)
+    assert effects(mut m) == "hangup, save 2, quit"
+}
+
+test "blank lines before a reply are dropped, inside it they stay" {
+    let m = ready()
+    say(mut m, "hi", 10u64)
+    app.reply_event(mut m, .Reasoning { text: "hmm" }, 20u64)
+    app.reply_event(mut m, .Text { text: "\n" }, 21u64)
+    app.reply_event(mut m, .Text { text: "\n  Hello" }, 22u64)
+    app.reply_event(mut m, .Text { text: "\n\n" }, 23u64)
+    app.reply_event(mut m, .Text { text: "there" }, 24u64)
+    assert m.ui.conversations[0].messages[1].text == "Hello\n\nthere"
+}
+
+test "a rescan keeps the chosen model, wherever it moved in the list" {
+    let m = ready()
+    m.ui.model = .Some(1u64)
+    app.set_models(mut m, [model_file("new", true), model_file("a", true), model_file("b", true)], 5u64)
+    assert m.ui.model == .Some(2u64)
+    assert effects(mut m) == ""
+}
+
+test "a rescan that loses the running model stops it" {
+    let m = ready()
+    app.set_models(mut m, [model_file("b", true)], 5u64)
+    assert m.ui.model == .Some(0u64)
+    assert m.ui.engine is .Stopped
+    assert effects(mut m) == "stop"
+}
+
+test "scrolling is kept until the next question" {
+    let m = ready()
+    say(mut m, "hi", 10u64)
+    let up = view.Scroll.At { spot: view.Spot { chat: m.ui.conversations[0].id, message: 0u64 }, offset: 4.0 }
+    app.update(mut m, .Scroll { to: up }, 11u64)
+    app.reply_event(mut m, .Text { text: "a" }, 12u64)
+    assert m.ui.scroll == up
+    app.reply_event(mut m, .Done { reason: "stop" }, 13u64)
+    say(mut m, "more", 14u64)
+    assert m.ui.scroll == .Bottom
+}
+
+test "a reply's thinking opens and closes" {
+    let m = ready()
+    let spot = view.Spot { chat: 1u64, message: 1u64 }
+    app.update(mut m, .ToggleReasoning { spot }, 1u64)
+    assert m.ui.open_reasoning == .Some(spot)
+    app.update(mut m, .ToggleReasoning { spot }, 2u64)
+    assert m.ui.open_reasoning == .None
+}

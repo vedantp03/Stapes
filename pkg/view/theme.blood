@@ -1,0 +1,137 @@
+/// Colours, type sizes and the small controls everything else is drawn with.
+namespace view
+
+/// Styles for one frame. Interned once per draw.
+@derive(Copy)
+priv struct Look {
+    title: ui.StyleId
+    label: ui.StyleId
+    muted: ui.StyleId
+    small: ui.StyleId
+    small_strong: ui.StyleId
+    button: ui.StyleId
+}
+
+priv const SIDEBAR_W: f32 = 244.0
+priv const COLUMN_W: f32 = 720.0
+
+priv fn ink(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+
+priv fn c_bg() -> ui.Color { ink(0x171618) }
+priv fn c_side() -> ui.Color { ink(0x1D1C1F) }
+priv fn c_panel() -> ui.Color { ink(0x242326) }
+priv fn c_well() -> ui.Color { ink(0x111012) }
+priv fn c_line() -> ui.Color { ink(0x343237) }
+priv fn c_text() -> ui.Color { ink(0xECEAEC) }
+priv fn c_muted() -> ui.Color { ink(0xADA9B0) }
+priv fn c_faint() -> ui.Color { ink(0x8F8A93) }
+priv fn c_accent() -> ui.Color { ink(0xB3262E) }
+priv fn c_accent_hot() -> ui.Color { ink(0xC7333C) }
+priv fn c_accent_down() -> ui.Color { ink(0x97202A) }
+priv fn c_rose() -> ui.Color { ink(0xF08A88) }
+priv fn c_ready() -> ui.Color { ink(0x5FB67C) }
+priv fn c_busy() -> ui.Color { ink(0xD9A54A) }
+/// Highlights are solid: the window blends in linear light, where a faint white wash turns bright.
+priv fn c_hover() -> ui.Color { ink(0x2A282D) }
+priv fn c_press() -> ui.Color { ink(0x3A373E) }
+priv fn c_chosen() -> ui.Color { ink(0x323036) }
+/// Panels tinted with the accent.
+priv fn c_tint() -> ui.Color { ink(0x3A2024) }
+priv fn c_tint_line() -> ui.Color { ink(0x6B3A3E) }
+
+priv const UI_PT: f32 = 13.0
+priv const SMALL_PT: f32 = 12.0
+
+priv fn type_style(mut v: ui.View<view.Msg>, pt: f32, face: u8, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.sized(pt, face), color: .Some(color) })
+}
+
+priv fn look(mut v: ui.View<view.Msg>) -> Look {
+    Look {
+        title: type_style(mut v, 15.0, ui.FACE_SEMIBOLD, c_text())
+        label: type_style(mut v, UI_PT, ui.FACE_REGULAR, c_text())
+        muted: type_style(mut v, UI_PT, ui.FACE_REGULAR, c_muted())
+        small: type_style(mut v, SMALL_PT, ui.FACE_REGULAR, c_faint())
+        small_strong: type_style(mut v, SMALL_PT, ui.FACE_MEDIUM, c_muted())
+        button: type_style(mut v, UI_PT, ui.FACE_MEDIUM, c_text())
+    }
+}
+
+/// One line of text in a box of fixed height, ending in "..." when it doesn't fit.
+priv fn line(mut v: ui.View<view.Msg>, key: str, text: str, h: f32, style: ui.StyleId) {
+    v.text_box(key, text, .Fill, .Fixed(h), style)
+}
+
+priv fn icon(mut v: ui.View<view.Msg>, key: str, symbol: str, pt: f32, color: ui.Color) {
+    v.system_symbol(key, symbol, pt + 5.0, pt, ui.FACE_MEDIUM, .Color { color })
+    v.decorative()
+}
+
+/// How a button looks: filled with the accent, outlined, or bare until the pointer is on it.
+@derive(Copy, Eq)
+priv enum Tone { Primary, Outline, Quiet, Danger }
+
+priv fn button_style(mut v: ui.View<view.Msg>, tone: Tone, enabled: bool, radius: f32) -> ui.StyleId {
+    let s = ui.Style { radius, corners: .Rounded }
+    match tone {
+        .Primary => {
+            s.bg = .Some(if enabled { c_accent() } else { c_panel() })
+            if enabled { s.hover_bg = .Some(c_accent_hot()); s.pressed_bg = .Some(c_accent_down()) }
+        }
+        .Danger => {
+            s.bg = .Some(c_accent())
+            s.hover_bg = .Some(c_accent_hot())
+            s.pressed_bg = .Some(c_accent_down())
+        }
+        .Outline => {
+            s.border_w = 1.0
+            s.border = .Some(c_line())
+            if enabled { s.hover_bg = .Some(c_hover()); s.pressed_bg = .Some(c_press()) }
+        }
+        .Quiet => if enabled { s.hover_bg = .Some(c_hover()); s.pressed_bg = .Some(c_press()) }
+    }
+    v.style(s)
+}
+
+/// A button with an optional icon before its label. A disabled one sends nothing.
+priv fn button(mut v: ui.View<view.Msg>, key: str, symbol: str, label: str, tone: Tone, h: f32, enabled: bool, move msg: view.Msg) {
+    let style = button_style(mut v, tone, enabled, 7.0)
+    let color = if !enabled { c_faint() } else if tone is .Quiet { c_muted() } else { c_text() }
+    let text = type_style(mut v, if h < 28.0 { SMALL_PT } else { UI_PT }, ui.FACE_MEDIUM, color)
+    let side: f32 = if h < 28.0 { 8.0 } else { 12.0 }
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(h), gap: 5.0, align: .Center, justify: .Center, style, pad: ui.Insets.xy(side, 0.0) }) { mut v =>
+        v.on_click(move msg)
+        v.describe(if enabled { 0 } else { ui.DISABLED }, label)
+        if !symbol.is_empty() { icon(mut v, "icon", symbol, if h < 28.0 { 11.0 } else { 12.5 }, color) }
+        v.text_box("label", label, .Hug, .Hug, text)
+    }
+}
+
+/// A square button holding only an icon. `label` is what a screen reader says.
+priv fn icon_button(mut v: ui.View<view.Msg>, key: str, symbol: str, label: str, side: f32, pt: f32, move msg: view.Msg) {
+    let style = button_style(mut v, .Quiet, true, 6.0)
+    v.row(key, ui.Box { w: .Fixed(side), h: .Fixed(side), align: .Center, justify: .Center, style }) { mut v =>
+        v.on_click(move msg)
+        v.describe(0, label)
+        icon(mut v, "icon", symbol, pt, c_muted())
+    }
+}
+
+priv fn hairline(mut v: ui.View<view.Msg>, key: str) {
+    let style = v.style(ui.Style { bg: .Some(c_line()) })
+    v.rect(key, ui.Box { w: .Fill, h: .Fixed(1.0), style })
+}
+
+/// Lines of already wrapped text in one style.
+priv fn paragraph(mut v: ui.View<view.Msg>, key: str, text: str, lines: Vec<Line>, line_h: f32, style: ui.StyleId) {
+    v.col(key, ui.Box { h: .Fixed(line_h * lines.len().to_f32()) }) { mut v =>
+        for i in 0..lines.len() {
+            v.row_ix(i, ui.Box { h: .Fixed(line_h), align: .Center }) { mut v =>
+                for s in lines[i].segs {
+                    let t: view str = text[s.from..s.to]
+                    if lines[i].cut { v.text_box("t", "$t \u{2026}", .Fill, .Fixed(line_h), style) } else { v.text_box("t", t, .Hug, .Hug, style) }
+                }
+            }
+        }
+    }
+}

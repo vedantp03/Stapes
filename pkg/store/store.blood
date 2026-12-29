@@ -1,0 +1,166 @@
+/// Chats and settings on disk, under one private folder:
+///
+///     ROOT/settings.json
+///     ROOT/chats/ID.json     one conversation each
+///
+/// Every file holds `{"version":1,"data":{..}}`.
+namespace store
+
+/// Raise this when the shape of a saved file changes, and teach `read_saved` to migrate the old one.
+/// A new field with a default doesn't need it: files without the field still load.
+const FORMAT: u64 = 1
+const FOLDER_MODE: u32 = 0o700
+const FILE_MODE: u32 = 0o600
+const SUFFIX: str = ".json"
+/// The most bytes a saved file may have. The longest real chats are a few megabytes.
+const FILE_MAX: u64 = 67_108_864
+
+pub struct Loaded {
+    pub settings: domain.Settings
+    /// Newest first.
+    pub conversations: Vec<domain.Conversation>
+    /// Files that are damaged, unreadable or from a newer version. They stay on disk untouched.
+    pub skipped: u64
+}
+
+@derive(std.Json)
+priv struct Saved {
+    version: u64
+    /// JSON of the settings or the chat. Kept as text so the version can be read before the shape.
+    @std.Json(raw)
+    data: str
+}
+
+/// A file was read, but this version of Stapes can't use what is in it.
+@derive(Copy, Show)
+priv struct Unusable {}
+
+/// Everything that can be read. What can't be is counted in `skipped`, so one bad file never keeps
+/// the app from opening. Also clears what a crash during an earlier save left behind.
+pub fn load(root: str) -> store.Loaded needs { std.sys.Fs } {
+    clear_leftovers(root)
+    clear_leftovers(chats_dir(root))
+    let skipped: u64 = 0
+    let settings = domain.Settings {}
+    try {
+        if read_saved<domain.Settings>(settings_path(root))? is .Some(found) { settings = found }
+    } catch { std.sys.IoError { .. } | Unusable { .. } => { skipped += 1 } }
+
+    let conversations: Vec<domain.Conversation> = []
+    let names = try { chat_files(root)? } catch { std.sys.IoError { .. } => {
+        skipped += 1
+        []
+    } }
+    for name in names {
+        let chat = read_saved<domain.Conversation>(std.path.join(chats_dir(root), name)) ?? .None
+        if chat is .Some(c) && "${c.id}$SUFFIX" == name {
+            conversations.push(c.clone())
+        } else {
+            skipped += 1
+        }
+    }
+    conversations.sort_by { a, b => b.updated_ms.cmp(a.updated_ms).then(b.id.cmp(a.id)) }
+    store.Loaded { settings, conversations, skipped }
+}
+
+pub fn save_settings(root: str, s: domain.Settings) needs { std.sys.Fs } fails { std.sys.IoError } {
+    make_private_dir(root)?
+    save(settings_path(root), s) { _ => true }?
+}
+
+pub fn save_conversation(root: str, c: domain.Conversation) needs { std.sys.Fs } fails { std.sys.IoError } {
+    make_private_dir(root)?
+    make_private_dir(chats_dir(root))?
+    save(chat_path(root, c.id), c) { old => old.id == c.id }?
+}
+
+/// Removes that one chat's file. A chat that is already gone is fine.
+pub fn delete_conversation(root: str, id: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.sys.Fs.remove(chat_path(root, id))) is .Err(e) && !(e.kind is .NotFound) { fail e.clone() }
+}
+
+priv fn settings_path(root: str) -> str { std.path.join(root, "settings$SUFFIX") }
+
+priv fn chats_dir(root: str) -> str { std.path.join(root, "chats") }
+
+priv fn chat_path(root: str, id: u64) -> str { std.path.join(chats_dir(root), "$id$SUFFIX") }
+
+/// Names of the files that should be chats. Hidden files are left out: temporary files that a crash
+/// left behind, and Finder's own.
+priv fn chat_files(root: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = try { std.sys.Fs.list(chats_dir(root))? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => []
+        _ => ?
+    }
+    [e.name.clone() for e in entries if e.name.ends_with(SUFFIX) && !e.name.starts_with(".")]
+}
+
+/// Removes the temporary files of saves that never finished. Each can hold a whole chat, which would
+/// otherwise outlive the chat being deleted. The file it was meant to replace is still there.
+priv fn clear_leftovers(dir: str) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+    for e in entries {
+        if is_leftover(e.name) { let _ = try std.sys.Fs.remove(std.path.join(dir, e.name)) }
+    }
+}
+
+/// Only names that `save` makes: `.settings.json.blood-tmp-*` and `.ID.json.blood-tmp-*`.
+priv fn is_leftover(name: str) -> bool {
+    let at = name.find_from("$SUFFIX.blood-tmp-", 0) catch { NotFound { .. } => return false }
+    if at < 2 || !name.starts_with(".") { return false }
+    let stem = name[1..at]
+    let id: Option<u64> = try std.num.parse_u64(stem)
+    stem == "settings" || id is .Some(_)
+}
+
+/// `.None` when there is no such file.
+priv fn read_saved<T: std.Json>(path: str) -> Option<T> needs { std.sys.Fs } fails { std.sys.IoError, Unusable } {
+    // Unlike `read_text`, this never hangs on a named pipe.
+    let bytes = try { std.sys.Fs.read_regular_bounded(path, FILE_MAX)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None
+        _ => ?
+    }
+    try {
+        let saved = std.json.decode<Saved>(bytes.to_str()?)?
+        if saved.version != FORMAT { fail Unusable {} }
+        .Some(std.json.decode<T>(saved.data)?)
+    } catch { std.Malformed { .. } | std.json.Bad { .. } | Unusable { .. } => fail Unusable {} }
+}
+
+/// Replaces `path` in one step: the new text goes to a temporary file beside it, which is flushed
+/// and then renamed over it. A crash or a full disk leaves the old file whole.
+///
+/// A file already there that can't be read, or that doesn't `belong` at this path, is kept under
+/// another name.
+priv fn save<T: std.Json>(path: str, data: T, belongs: (T) -> bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = std.json.encode(Saved { version: FORMAT, data: std.json.encode(data) })
+    let keep_old = try {
+        if read_saved<T>(path)? is .Some(old) { !belongs(old) } else { false }
+    } catch {
+        Unusable { .. } => true
+        _ => ?
+    }
+    let file = std.sys.AtomicFile.create(path, FILE_MODE)?
+    {
+        errdefer std.sys.AtomicFile.abort(move file)
+        std.sys.AtomicFile.write_all(file, text)?
+        if keep_old { set_aside(path)? }
+    }
+    std.sys.AtomicFile.commit_durable(move file, .Ordered)?
+}
+
+/// Moves a file this version can't use to a free name beside it, such as
+/// `settings.unreadable-1.json`, so that saving doesn't destroy it.
+priv fn set_aside(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stem = path[0..path.len() - SUFFIX.len()]
+    loop (n: u64 = 1) {
+        let kept = "$stem.unreadable-$n$SUFFIX"
+        if !std.sys.Fs.exists(kept)? { return std.sys.Fs.rename(path, kept)? }
+        continue(n + 1)
+    }
+}
+
+/// Makes the folder if it's missing. The permissions of one that exists are the user's business.
+priv fn make_private_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.sys.Fs.create_dir_mode(path, FOLDER_MODE)) is .Err(e) && !(e.kind is .Exists) { fail e.clone() }
+}

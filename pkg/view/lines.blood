@@ -1,0 +1,270 @@
+/// Breaks styled text into lines itself, so every line's height and every message's height is known
+/// before layout. That is what lets the transcript draw only the messages on screen and stay put
+/// while text streams in below. Widths are sums of single-character advances, which come out equal
+/// to or a hair wider than the shaped text, so a line never runs past its box.
+namespace view
+
+/// How a run of text is drawn.
+@derive(Copy, Eq, Show)
+priv enum Face {
+    Body
+    Strong
+    Emphasis
+    /// Inline code, in a grey chip.
+    Code
+    /// Lines of a code block.
+    Mono
+    Faint
+}
+
+/// Bytes `from..to` of a paragraph drawn in one face. Spans cover the text in order, without gaps.
+@derive(Copy, Eq, Show)
+priv struct Span {
+    from: u64
+    to: u64
+    face: Face
+}
+
+/// One line: the spans it holds, cut to the line, and its width in points.
+@derive(Eq, Show)
+priv struct Line {
+    segs: Vec<Span> = []
+    w: f32 = 0.0
+    /// More text follows that isn't shown, so the line ends in "...".
+    cut: bool = false
+}
+
+/// Space inside the grey chip behind inline code, on each side.
+priv const CHIP_PAD: f32 = 4.0
+/// Inline code is set a little smaller than the text around it, because mono faces look bigger.
+priv const CHIP_SCALE: f32 = 0.9
+/// Point size the advance tables are measured at. Other sizes scale from it.
+priv const BASE_PT: f32 = 15.0
+/// Smaller type is set looser than the scaled table says.
+priv const TRACKING_ROOM: f32 = 1.03
+
+/// Character advances at `BASE_PT`, in points.
+priv struct Widths {
+    body: [f32; 96] = [0.0; 96]
+    strong: [f32; 96] = [0.0; 96]
+    mono: f32 = 0.0
+    wide: f32 = 0.0
+    emoji: f32 = 0.0
+    other: Vec<(u32, f32, f32)> = []
+}
+
+/// Characters outside ASCII that get their own measured advance. Past this many, an average does.
+priv const MAX_OTHER: u64 = 160
+
+/// East Asian characters that fill a square, where a line may break on either side.
+priv fn is_wide(c: u32) -> bool {
+    (c >= 0x1100 && c <= 0x115F) || (c >= 0x2E80 && c <= 0xA4CF) || (c >= 0xAC00 && c <= 0xD7A3)
+        || (c >= 0xF900 && c <= 0xFAFF) || (c >= 0xFE30 && c <= 0xFE6F) || (c >= 0xFF00 && c <= 0xFF60)
+        || (c >= 0x20000 && c <= 0x3FFFD)
+}
+
+priv fn is_emoji(c: u32) -> bool {
+    (c >= 0x1F000 && c <= 0x1FAFF) || (c >= 0x2600 && c <= 0x27BF) || (c >= 0x2B00 && c <= 0x2BFF)
+}
+
+/// Punctuation that must stay with the character before it.
+priv fn is_closing(c: u32) -> bool {
+    c == 0x3001 || c == 0x3002 || c == 0x300D || c == 0x300F || c == 0x3011 || c == 0x3015 || c == 0x3009
+        || c == 0x300B || c == 0xFF0C || c == 0xFF0E || c == 0xFF09 || c == 0xFF01 || c == 0xFF1F
+        || c == 0xFF1A || c == 0xFF1B || c == 0x30FC || c == 0x2026
+}
+
+/// Punctuation that must stay with the character after it.
+priv fn is_opening(c: u32) -> bool {
+    c == 0x300C || c == 0x300E || c == 0x3010 || c == 0x3014 || c == 0x3008 || c == 0x300A || c == 0xFF08
+}
+
+priv fn body_font(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_REGULAR) }
+priv fn strong_font(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_SEMIBOLD) }
+priv fn mono_font(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_MONO) }
+
+priv const ASCII: str = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+
+/// Measures the ASCII table. Warm frames answer from the view's own cache.
+priv fn measure_widths(mut v: ui.View<view.Msg>) -> Widths {
+    let w = Widths {}
+    let body = body_font(BASE_PT)
+    let strong = strong_font(BASE_PT)
+    for i in 0..ASCII.len() {
+        let one: view str = ASCII[i..i + 1]
+        w.body[i] = v.measure_text(one, body)
+        w.strong[i] = v.measure_text(one, strong)
+    }
+    w.mono = v.measure_text("0", mono_font(BASE_PT))
+    w.wide = v.measure_text("中", body)
+    w.emoji = v.measure_text("😀", body)
+    w
+}
+
+priv fn find_other(w: Widths, c: u32) -> Option<u64> {
+    for i in 0..w.other.len() {
+        if w.other[i].0 == c { return .Some(i) }
+    }
+    .None
+}
+
+/// Measures the characters of `text` the table does not know yet.
+priv fn learn(mut w: Widths, mut v: ui.View<view.Msg>, text: str) {
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        if text.byte(i) < 0x80 { i += 1; continue }
+        let (c, len) = ui.utf8_scalar(text, i, n)
+        let next = i + len
+        if !is_wide(c) && !is_emoji(c) && w.other.len() < MAX_OTHER && find_other(w, c) is .None {
+            let one: view str = text[i..next]
+            w.other.push((c, v.measure_text(one, body_font(BASE_PT)), v.measure_text(one, strong_font(BASE_PT))))
+        }
+        i = next
+    }
+}
+
+/// The advance of the character starting at byte `at`, at `BASE_PT`.
+priv fn advance(w: Widths, text: str, at: u64, face: Face) -> f32 {
+    let b = text.byte(at)
+    let bold = face is .Strong | .Emphasis
+    if b < 0x80 {
+        if face is .Mono { return w.mono }
+        if face is .Code { return w.mono * CHIP_SCALE }
+        if b < 0x20 || b == 0x7F { return 0.0 }
+        let i = (b - 0x20).to_u64()
+        return if bold { w.strong[i] } else { w.body[i] }
+    }
+    let (c, _) = ui.utf8_scalar(text, at, text.len())
+    if is_wide(c) { return w.wide }
+    if is_emoji(c) { return w.emoji }
+    if find_other(w, c) is .Some(i) {
+        let own = if bold { w.other[i].2 } else { w.other[i].1 }
+        return if face is .Code | .Mono { std.num.max<f32>(own, w.mono) } else { own }
+    }
+    w.wide * 0.68
+}
+
+priv fn next_char(text: str, at: u64) -> u64 {
+    let n = text.len()
+    if text.byte(at) < 0x80 && (at + 1 == n || text.byte(at + 1) < 0x80) { return at + 1 }
+    ui.next_utf8_cluster(text, at, n)
+}
+
+priv fn scalar(text: str, at: u64) -> u32 {
+    if at >= text.len() { return 0 }
+    ui.utf8_scalar(text, at, text.len()).0
+}
+
+/// Whether a line may end after the character `c` when `next` follows it.
+priv fn breaks_after(c: u32, next: u32) -> bool {
+    if c == ' ' { return next != ' ' }
+    if is_wide(c) { return !is_closing(next) && !is_opening(c) }
+    if is_wide(next) { return !is_closing(next) }
+    let plain = next >= 'A' && next != 0x7F && !is_closing(next)
+    (c == '-' || c == '/' || c == '_') && plain
+}
+
+priv fn scale_of(pt: f32) -> f32 {
+    if pt < BASE_PT { pt / BASE_PT * TRACKING_ROOM } else { pt / BASE_PT }
+}
+
+/// Splits `text` into lines at most `width` points wide. A word wider than a whole line breaks
+/// between characters, never inside one. Always answers at least one line.
+priv fn wrap(w: Widths, text: str, spans: [Span], pt: f32, width: f32) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let n = text.len()
+    let k = scale_of(pt)
+    let from: u64 = 0
+    let x: f32 = 0.0
+    // Where the line would end if the next character did not fit, and its width up to there.
+    let cut: u64 = 0
+    let cut_x: f32 = 0.0
+    let at: u64 = 0
+    let span: u64 = 0
+    let last = Face.Body
+    while at < n {
+        if text.byte(at) == '\n' {
+            out.push(cut_line(text, spans, from, at, x))
+            at += 1
+            from = at
+            cut = at
+            x = 0.0
+            cut_x = 0.0
+            continue
+        }
+        while span + 1 < spans.len() && at >= spans[span].to { span += 1 }
+        let face = if spans.len() == 0 { Face.Body } else { spans[span].face }
+        let step = advance(w, text, at, face) * k
+        if face is .Code && (at == from || last != face) { step += 2.0 * CHIP_PAD }
+        if x + step > width && at > from && text.byte(at) != ' ' {
+            if cut > from {
+                out.push(cut_line(text, spans, from, cut, cut_x))
+                from = cut
+                x = x - cut_x
+            } else {
+                out.push(cut_line(text, spans, from, at, x))
+                from = at
+                x = 0.0
+            }
+            cut = from
+            cut_x = 0.0
+            continue
+        }
+        let next = next_char(text, at)
+        x += step
+        last = face
+        if next < n && breaks_after(scalar(text, at), scalar(text, next)) {
+            cut = next
+            cut_x = x
+        }
+        at = next
+    }
+    out.push(cut_line(text, spans, from, n, x))
+    out
+}
+
+/// The line holding bytes `from..to`, without the spaces it was broken at.
+priv fn cut_line(text: str, spans: [Span], from: u64, to: u64, w: f32) -> Line {
+    let end = to
+    while end > from && text.byte(end - 1) == ' ' { end -= 1 }
+    let segs: Vec<Span> = []
+    if spans.len() == 0 && end > from { segs.push(Span { from, to: end, face: .Body }) }
+    for s in spans {
+        let a = std.num.max<u64>(s.from, from)
+        let b = std.num.min<u64>(s.to, end)
+        if a < b { segs.push(Span { from: a, to: b, face: s.face }) }
+    }
+    Line { segs, w }
+}
+
+/// The first `most` lines of `text`. When there are more, the last one is marked as cut and holds
+/// the rest of its paragraph, for the text system to shorten to fit.
+priv fn first_lines(move lines: Vec<Line>, text: str, most: u64) -> Vec<Line> {
+    if most == 0 || lines.len() <= most { return lines }
+    lines.truncate(most)
+    let i = most - 1
+    let n = lines[i].segs.len()
+    if n > 0 {
+        let from = lines[i].segs[n - 1].to
+        lines[i].segs[n - 1].to = std.text.find_from(text, "\n", from) catch { std.NotFound => text.len() }
+    }
+    lines[i].cut = true
+    lines
+}
+
+/// Whether text starts out right to left: its first letter is Hebrew, Arabic or alike.
+priv fn is_rtl(text: str) -> bool {
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        let (c, len) = ui.utf8_scalar(text, i, n)
+        match ui.tokens.bidi_class(c) {
+            ui.tokens.BIDI_L => return false
+            ui.tokens.BIDI_R | ui.tokens.BIDI_AL => return true
+            _ => ()
+        }
+        i += len
+    }
+    false
+}

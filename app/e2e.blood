@@ -1,0 +1,110 @@
+/// Drives the real app without a window, against `tools/mock_engine.py`. Run it through `tools/e2e.sh`.
+namespace app.e2e
+
+const LIMIT_MS: u64 = 15_000
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let args = std.os.args()
+        let scenario = if args.len() > 0 { args[0].clone() } else { "chat" }
+        let r = ui.app.Runner.open_headless<ui.app.Main, view.Msg>()
+        let places = app.find_places()
+        let m = app.Model {}
+        app.restore(mut m, places)
+        let w = app.no_wires()
+        let problem = play(scenario, mut m, mut w, places, mut r)
+        app.shut_down(move w)
+        r.close()
+        if problem is .Some(p) {
+            std.sys.Stdio.eprintln("FAIL $scenario: $p")
+            return 1u8
+        }
+        std.sys.Stdio.eprintln("ok $scenario")
+        0u8
+    }
+}
+
+/// Runs the app's loop until `done`, or gives up. Returns whether `done` came true.
+priv fn until(mut m: app.Model, mut w: app.Wires, places: app.Places, mut r: ui.app.Runner<ui.app.Main, view.Msg>, done: (app.Model) -> bool) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Stdio, ui.WindowHost } {
+    let start = app.now_ms()
+    while app.now_ms() < start + LIMIT_MS {
+        let _ = app.carry_out(mut m, mut w, places, mut r)
+        app.poll(mut m, mut w, places)
+        if done(m) && m.effects.is_empty() { return true }
+        std.sys.Clock.sleep(std.time.millis(5i64))
+    }
+    false
+}
+
+priv fn say(mut m: app.Model, text: str) needs { std.sys.Clock } {
+    m.ui.composer.set(text)
+    app.update(mut m, .Send, app.now_ms())
+}
+
+priv fn last_reply(m: app.Model) -> domain.ChatMessage {
+    let c = m.ui.conversations[0]
+    c.messages[c.messages.len() - 1].clone()
+}
+
+priv fn play(scenario: str, mut m: app.Model, mut w: app.Wires, places: app.Places, mut r: ui.app.Runner<ui.app.Main, view.Msg>) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Stdio, ui.WindowHost } {
+    if m.ui.models.is_empty() || m.ui.model is .None { return .Some("no usable model found") }
+    if scenario == "reopen" {
+        if m.ui.conversations.len() != 1u64 { return .Some("expected 1 saved chat, found ${m.ui.conversations.len()}") }
+        if !last_reply(m).text.contains("Stand-in") { return .Some("the saved reply is wrong: ${last_reply(m).text}") }
+        return .None
+    }
+    say(mut m, "Hello there")
+    if scenario == "load" {
+        if !until(mut m, mut w, places, mut r, { x => x.ui.engine is .Failed { .. } }) { return .Some("a failed load went unnoticed") }
+        if m.ui.notice.is_empty() || m.ui.composer.value != "Hello there" { return .Some("no reason shown, or the question was lost") }
+        std.sys.Stdio.eprintln("   notice: ${m.ui.notice}")
+        return .None
+    }
+    if scenario == "window" {
+        // The real window loop, asleep between events: words must show up as they arrive, not at the next timer.
+        let looks: u64 = 0
+        let seen: u64 = 0
+        let start = app.now_ms()
+        while m.ui.replying && app.now_ms() < start + LIMIT_MS {
+            if !app.turn(mut m, mut w, places, mut r) { return .Some("the window closed by itself") }
+            if m.pieces > seen { looks += 1; seen = m.pieces }
+        }
+        if m.ui.replying || !last_reply(m).text.starts_with("Stand-in reply") { return .Some("no reply through the window loop: ${m.ui.notice}") }
+        std.sys.Stdio.eprintln("   $seen pieces shown in $looks steps, the first after ${last_reply(m).first_token_ms} ms")
+        if looks * 2u64 < seen { return .Some("the reply came in lumps") }
+        return .None
+    }
+    if scenario == "thief" {
+        if !until(mut m, mut w, places, mut r, { x => x.ui.engine is .Failed { .. } }) { return .Some("the taken port went unnoticed") }
+        if m.ui.composer.value != "Hello there" { return .Some("the question was lost") }
+        std.sys.Stdio.eprintln("   notice: ${m.ui.notice}")
+        return .None
+    }
+    if scenario == "stop" || scenario == "crash" {
+        if !until(mut m, mut w, places, mut r, { x => x.pieces > 5u64 }) { return .Some("no reply started: ${m.ui.notice}") }
+        if scenario == "stop" { app.update(mut m, .Stop, app.now_ms()) } else { std.sys.Stdio.eprintln("READY-TO-CRASH") }
+        if !until(mut m, mut w, places, mut r, { x => !x.ui.replying }) { return .Some("the reply never ended") }
+        if !last_reply(m).stopped || last_reply(m).text.is_empty() { return .Some("the partial reply was lost") }
+        if scenario == "crash" {
+            if !until(mut m, mut w, places, mut r, { x => x.ui.engine is .Failed { .. } }) { return .Some("the crash went unnoticed") }
+            std.sys.Stdio.eprintln("   notice: ${m.ui.notice}")
+        }
+        say(mut m, "Again")
+        if !until(mut m, mut w, places, mut r, { x => x.pieces > 5u64 && x.ui.replying }) { return .Some("could not chat again: ${m.ui.notice}") }
+        return .None
+    }
+    if !until(mut m, mut w, places, mut r, { x => !x.ui.replying }) { return .Some("the reply never ended") }
+    if scenario == "http400" {
+        if m.ui.notice.is_empty() || m.ui.composer.value != "Hello there" { return .Some("no reason shown, or the question was lost") }
+    } else if scenario == "midstream" || scenario == "drop" {
+        if m.ui.notice.is_empty() || last_reply(m).text.is_empty() { return .Some("no reason shown, or the partial reply was lost") }
+    } else {
+        let got = last_reply(m)
+        if got.stopped || !got.text.starts_with("Stand-in reply") || !got.text.contains("🌊") { return .Some("wrong reply: ${got.text} / ${m.ui.notice}") }
+        if scenario == "think" && got.reasoning.is_empty() { return .Some("the thinking text is missing") }
+        if scenario == "think" && got.text.contains("think>") { return .Some("a think tag leaked into the reply") }
+        std.sys.Stdio.eprintln("   ${got.tokens} tokens, first after ${got.first_token_ms} ms, ${got.tokens_per_sec_x10() / 10u64} per second")
+    }
+    if !m.ui.notice.is_empty() { std.sys.Stdio.eprintln("   notice: ${m.ui.notice}") }
+    .None
+}

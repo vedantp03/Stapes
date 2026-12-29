@@ -1,0 +1,455 @@
+/// Runs the package against real processes and sockets. `tools/mock_engine.py` stands in for the
+/// engine.
+namespace engine
+
+const SECOND_NS: u64 = 1_000_000_000
+
+/// Writes a program that sets the stand-in's options, then becomes the stand-in, so the process id
+/// stays the same.
+priv fn stand_in(dir: std.test.TempDir, options: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    // From the workspace root, or from this package's folder.
+    let root = if std.sys.Fs.exists("tools/mock_engine.py")? { "." } else { "../.." }
+    let mock = std.sys.Fs.resolve("$root/tools/mock_engine.py")?
+    program(dir, "exec env $options '$mock' \"$$@\"")?
+}
+
+priv fn program(dir: std.test.TempDir, script: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = dir.join("engine")?
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o700)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, "#!/bin/sh\n$script\n")?
+    path
+}
+
+priv fn config(dir: std.test.TempDir, program: str) -> engine.Config fails { std.sys.IoError } {
+    engine.Config {
+        program: program.clone(),
+        model_path: "/models/tiny model.gguf",
+        context_tokens: 4096,
+        reply_tokens: 256,
+        thinking: false,
+        log_path: dir.join("engine.log")?,
+    }
+}
+
+priv fn pids(e: engine.Engine) -> (u64, u64) {
+    match e.state {
+        .Running { child, watcher } => (child.pid().to_u64(), if watcher is .Some(w) { w.pid().to_u64() } else { 0 })
+        .Ended { .. } => (0, 0)
+    }
+}
+
+/// A finished process that nobody cleared away still counts as existing.
+priv fn exists(pid: u64) -> bool needs { std.sys.Process } {
+    (try std.sys.Process.kill(pid, 0)).is_ok()
+}
+
+priv fn gone_within(pid: u64, seconds: u64) -> bool needs { std.sys.Clock, std.sys.Process } {
+    let deadline = std.sys.Clock.now() + seconds * SECOND_NS
+    while exists(pid) {
+        if std.sys.Clock.now() > deadline { return false }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    true
+}
+
+priv fn exit_within(mut e: engine.Engine, seconds: u64) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let deadline = std.sys.Clock.now() + seconds * SECOND_NS
+    while std.sys.Clock.now() < deadline {
+        if e.exited() is .Some(reason) { return reason }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    "still running"
+}
+
+priv fn health(port: u16) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str("GET /health HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n")
+    b
+}
+
+priv fn chat(port: u16, question: str) -> std.bytes.Bytes {
+    let body = "{\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"$question\"}]}"
+    let b = std.bytes.Bytes.new()
+    b.push_str("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n")
+    b.push_str("Content-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body")
+    b
+}
+
+/// Sleeps until the socket has something to read, the way the window loop does.
+priv fn wait_readable(fd: i32) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let p = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut p)?
+    std.sys.Poll.register(mut p, fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events = []
+    let _ = std.sys.Poll.wait(mut p, mut events, .Some(SECOND_NS))?
+}
+
+/// Reads until the engine closes the connection.
+priv fn read_all(mut l: engine.Link, seconds: u64) -> str needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let got = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + seconds * SECOND_NS
+    while std.sys.Clock.now() < deadline {
+        match l.read(mut got) {
+            .Data => {}
+            .Later => wait_readable(l.raw_fd())?
+            .Closed => return std.text.from_utf8_lossy(got)
+        }
+    }
+    "timed out after ${got.len()} bytes"
+}
+
+priv fn ask(port: u16, request: std.bytes.Bytes, seconds: u64) -> str needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let l = engine.Link.open(port, request)
+    defer engine.Link.close(move l)
+    read_all(mut l, seconds)?
+}
+
+priv fn healthy_within(port: u16, seconds: u64) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + seconds * SECOND_NS
+    while std.sys.Clock.now() < deadline {
+        if ask(port, health(port), seconds)?.starts_with("HTTP/1.1 200") { return true }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    false
+}
+
+test "the engine starts, streams a whole reply, and leaves nothing behind when stopped" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let e = engine.Engine.start(config(dir, stand_in(dir, "MOCK_LOAD_MS=200 MOCK_TOKENS=12 MOCK_TOKEN_MS=2")?)?)
+        errdefer engine.Engine.stop(move e)
+        let (pid, watcher) = pids(e)
+        let port = e.port()
+        assert port > 1023
+        assert e.exited() is .None
+        assert healthy_within(port, 10)?
+        let reply = ask(port, chat(port, "hi"), 10)?
+        assert reply.starts_with("HTTP/1.1 200")
+        assert reply.contains("Stand-in")
+        assert reply.contains("\"completion_tokens\": 12")
+        assert reply.ends_with("data: [DONE]\n\n\r\n0\r\n\r\n")
+        assert e.exited() is .None
+        engine.Engine.stop(move e)
+        assert !exists(pid)
+        assert !exists(watcher)
+        assert (ask(port, health(port), 1) ?? "failed") == ""
+    }
+}
+
+test "the program gets the documented arguments, no input, and a private log that is only added to" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let cfg = config(dir, program(dir, "for a in \"$$@\"; do echo \"[$$a]\"; done\nread -r x || echo no input")?)?
+        let first = engine.Engine.start(cfg)
+        let port = first.port()
+        assert exit_within(mut first, 10) == "The engine stopped: no input"
+        engine.Engine.stop(move first)
+        let args = "[/models/tiny model.gguf]\n[--port]\n[$port]\n[--ctx]\n[4096]\n[--tail]\n[256]\n[--agents]\n[1]\n"
+        assert std.sys.Fs.read_text(cfg.log_path)? == "$args[--no-think]\nno input\n"
+        assert std.sys.Fs.stat(cfg.log_path)?.mode & 0o777 == 0o600
+
+        cfg.thinking = true
+        let second = engine.Engine.start(cfg)
+        let _ = exit_within(mut second, 10)
+        engine.Engine.stop(move second)
+        let log = std.sys.Fs.read_text(cfg.log_path)?
+        assert log.starts_with(args)
+        assert log.ends_with("[1]\nno input\n")
+    }
+}
+
+test "a missing program is reported, not a crash" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let e = engine.Engine.start(config(dir, "/nowhere/llama-blood-server")?)
+        assert e.exited() == .Some("The engine program was not found at /nowhere/llama-blood-server.")
+        assert e.exited().is_some()
+        assert e.port() == 0
+        engine.Engine.stop(move e)
+    }
+}
+
+test "a file that is not a program is reported" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("notes.txt")?
+        std.sys.write_text(path, "hello")?
+        let e = engine.Engine.start(config(dir, path)?)
+        assert e.exited() == .Some("The engine program at $path is not allowed to run.")
+        engine.Engine.stop(move e)
+    }
+}
+
+test "a log that can't be written is reported" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let cfg = config(dir, "/usr/bin/true")?
+        cfg.log_path = "/nowhere/engine.log"
+        let e = engine.Engine.start(cfg)
+        assert e.exited() == .Some("The engine log at /nowhere/engine.log could not be opened: No such file or directory.")
+        engine.Engine.stop(move e)
+    }
+}
+
+test "an engine that can't load its model says why, and is cleared away at once" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let e = engine.Engine.start(config(dir, stand_in(dir, "MOCK_LOAD_MS=0 MOCK_FAIL=load")?)?)
+        let (pid, watcher) = pids(e)
+        let reason = exit_within(mut e, 10)
+        assert reason.starts_with("The engine stopped with exit status 1: ")
+        assert reason.contains("cannot load the model")
+        assert !exists(pid)
+        assert !exists(watcher)
+        assert e.exited() == .Some(reason)
+        engine.Engine.stop(move e)
+    }
+}
+
+test "an old failure in the log is not blamed for a new one" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let cfg = config(dir, "/usr/bin/false")?
+        std.sys.write_text(cfg.log_path, "error: out of memory\n")?
+        let e = engine.Engine.start(cfg)
+        assert exit_within(mut e, 10) == "The engine stopped with exit status 1."
+        engine.Engine.stop(move e)
+    }
+}
+
+test "the reason prefers the error over what was printed after it, and stays short" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let long = "é".repeat(300)
+        let e = engine.Engine.start(config(dir, program(dir, "echo 'Error: no Metal device $long'\necho\necho 'see the manual'\nexit 7")?)?)
+        let reason = exit_within(mut e, 10)
+        assert reason.starts_with("The engine stopped with exit status 7: Error: no Metal device é")
+        assert reason.ends_with("é...")
+        assert reason.len() < 260
+        engine.Engine.stop(move e)
+    }
+}
+
+test "an engine killed from outside is noticed" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let e = engine.Engine.start(config(dir, stand_in(dir, "MOCK_LOAD_MS=60000")?)?)
+        errdefer engine.Engine.stop(move e)
+        let (pid, _) = pids(e)
+        std.sys.Process.kill(pid, std.sys.SIGKILL)?
+        assert exit_within(mut e, 10).starts_with("The engine stopped unexpectedly (signal 9)")
+        engine.Engine.stop(move e)
+    }
+}
+
+test "starting does not wait for the model, and stopping while it loads is quick" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let program = stand_in(dir, "MOCK_LOAD_MS=60000")?
+        let began = std.sys.Clock.now()
+        let e = engine.Engine.start(config(dir, program)?)
+        errdefer engine.Engine.stop(move e)
+        let (pid, watcher) = pids(e)
+        assert e.exited() is .None
+        assert ask(e.port(), health(e.port()), 1)? == ""
+        engine.Engine.stop(move e)
+        assert std.sys.Clock.now() - began < STOP_WAIT_NS
+        assert !exists(pid)
+        assert !exists(watcher)
+    }
+}
+
+test "stopping during a stream ends the stream and the process" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let e = engine.Engine.start(config(dir, stand_in(dir, "MOCK_LOAD_MS=0 MOCK_TOKENS=100000 MOCK_TOKEN_MS=5")?)?)
+        errdefer engine.Engine.stop(move e)
+        let (pid, _) = pids(e)
+        let port = e.port()
+        assert healthy_within(port, 10)?
+        let l = engine.Link.open(port, chat(port, "hi"))
+        defer engine.Link.close(move l)
+        let got = std.bytes.Bytes.new()
+        while got.len() < 2000 {
+            if l.read(mut got) is .Later { wait_readable(l.raw_fd())? }
+        }
+        engine.Engine.stop(move e)
+        assert !exists(pid)
+        let rest = read_all(mut l, 5) ?? "timed out"
+        assert !rest.starts_with("timed out")
+        assert !rest.contains("[DONE]")
+        assert l.read(mut got) == .Closed
+    }
+}
+
+test "a program that takes the port while the model loads is not mistaken for the engine" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let e = Engine.start(config(dir, stand_in(dir, "MOCK_LOAD_MS=60000")?)?)
+        errdefer engine.Engine.stop(move e)
+        assert !e.listening()
+        // The stranger here is this test itself.
+        let stranger = std.sys.Net.listen(std.sys.SocketAddr.localhost(e.port()), std.sys.ListenOptions {})?
+        assert !e.listening()
+        std.sys.Net.close_quiet(move stranger)
+        e.stop()
+    }
+}
+
+test "the engine itself is known to be listening once it answers" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let good = Engine.start(config(dir, stand_in(dir, "MOCK_LOAD_MS=50")?)?)
+        errdefer engine.Engine.stop(move good)
+        assert healthy_within(good.port(), 5)?
+        assert good.listening()
+        good.stop()
+    }
+}
+
+test "a crash says so without quoting an unrelated log line" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let e = Engine.start(config(dir, program(dir, "echo listening on 127.0.0.1; kill -SEGV $$$$")?)?)
+        assert exit_within(mut e, 5) == "The engine stopped unexpectedly (signal 11)."
+        e.stop()
+    }
+}
+
+test "a log that has grown large starts over" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let cfg = config(dir, program(dir, "echo new line; exit 3")?)?
+        std.sys.write_text(cfg.log_path, "old line\n".repeat(LOG_MAX / 9 + 1))?
+        let e = Engine.start(cfg)
+        assert exit_within(mut e, 5) == "The engine stopped with exit status 3: new line"
+        e.stop()
+        assert std.sys.Fs.read_text(cfg.log_path)? == "new line\n"
+    }
+}
+
+test "an engine that ignores the request to quit is killed after a short wait" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let e = engine.Engine.start(config(dir, stand_in(dir, "MOCK_LOAD_MS=0 MOCK_IGNORE_TERM=1")?)?)
+        errdefer engine.Engine.stop(move e)
+        let (pid, _) = pids(e)
+        assert healthy_within(e.port(), 10)?
+        let began = std.sys.Clock.now()
+        engine.Engine.stop(move e)
+        let took = std.sys.Clock.now() - began
+        assert took > SECOND_NS && took < 3 * SECOND_NS
+        assert !exists(pid)
+    }
+}
+
+test "the engine does not outlive an app that dies" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let e = engine.Engine.start(config(dir, stand_in(dir, "MOCK_LOAD_MS=60000")?)?)
+        let (pid, _) = pids(e)
+        let engine.Engine { state, .. } = move e
+        match move state {
+            .Ended { reason } => assert reason == ""
+            .Running { child, watcher } => {
+                defer std.sys.IoChild.abort(move child)
+                let .Some(w) = move watcher else { return }
+                defer std.sys.IoChild.abort(move w)
+                // What the kernel does to the pipe when the app is killed.
+                w.close_stdin()
+                assert child.wait_within(10 * SECOND_NS)? == .Some(.Signal(15))
+            }
+        }
+        assert !exists(pid)
+    }
+}
+
+test "a refused connection is closed from the start" {
+    provide { std.sys.Host } {
+        let port = free_port()?
+        let l = engine.Link.open(port, health(port))
+        let got = std.bytes.Bytes.new()
+        assert l.raw_fd() == -1
+        assert l.read(mut got) == .Closed
+        assert l.read(mut got) == .Closed
+        assert got.is_empty()
+        engine.Link.close(move l)
+    }
+}
+
+test "a reply of several megabytes arrives whole" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let e = engine.Engine.start(config(dir, stand_in(dir, "MOCK_LOAD_MS=0 MOCK_TOKENS=20000 MOCK_TOKEN_MS=0")?)?)
+        errdefer engine.Engine.stop(move e)
+        let port = e.port()
+        assert healthy_within(port, 10)?
+        let reply = ask(port, chat(port, "hi"), 20)?
+        engine.Engine.stop(move e)
+        assert reply.len() > 3_000_000
+        assert reply.split("\"content\": ").len() == 20_001
+        assert reply.ends_with("data: [DONE]\n\n\r\n0\r\n\r\n")
+    }
+}
+
+test "a dropped connection is closed, and what came before it is kept" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let e = engine.Engine.start(config(dir, stand_in(dir, "MOCK_LOAD_MS=0 MOCK_TOKENS=8 MOCK_TOKEN_MS=1 MOCK_FAIL=drop")?)?)
+        errdefer engine.Engine.stop(move e)
+        let port = e.port()
+        assert healthy_within(port, 10)?
+        let reply = ask(port, chat(port, "hi"), 10)?
+        engine.Engine.stop(move e)
+        assert reply.contains("Stand-in")
+        assert !reply.contains("[DONE]")
+    }
+}
+
+test "a request too big to send at once is finished by later reads" {
+    provide { std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let request = std.bytes.Bytes.from_vec(Vec.filled<u8>(20_000_000, 'x'))
+        request.push_str("END")
+        let began = std.sys.Clock.now()
+        let l = engine.Link.open(std.sys.Net.local_port(listener)?, request)
+        defer engine.Link.close(move l)
+        assert std.sys.Clock.now() - began < SECOND_NS
+        let peer = std.sys.Net.accept(listener)?
+        errdefer std.sys.Net.close_quiet(move peer)
+        assert l.sent < request.len()
+        let received = std.bytes.Bytes.new()
+        let got = std.bytes.Bytes.new()
+        let deadline = std.sys.Clock.now() + 10 * SECOND_NS
+        while received.len() < request.len() && std.sys.Clock.now() < deadline {
+            assert l.read(mut got) == .Later
+            wait_readable(peer.borrow().raw_fd())?
+            let _ = std.sys.Net.recv_upto(peer, mut received, 1_000_000)?
+        }
+        assert received.len() == request.len()
+        assert received.view_of()[20_000_000..] == b"END"
+        std.sys.Net.close_quiet(move peer)
+        assert (read_all(mut l, 5) ?? "failed") == ""
+    }
+}

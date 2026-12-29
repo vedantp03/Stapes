@@ -1,0 +1,52 @@
+namespace wire
+
+/// The part of a request after its headers.
+priv fn body_of(request: std.bytes.Bytes) -> str fails { NotFound, std.Malformed } {
+    request.to_str()?.split_once("\r\n\r\n")?.after
+}
+
+priv fn turn(role: domain.Role, text: str) -> domain.ChatMessage {
+    domain.ChatMessage { role, text: text.clone() }
+}
+
+test "a chat request is exactly what the engine expects" {
+    let request = wire.chat_request(8123, [turn(.User, "Hi")], wire.ChatOptions { max_tokens: 256, thinking: false })
+    let body = """
+        {"model":"local","stream":true,"stream_options":{"include_usage":true},"max_tokens":256,"chat_template_kwargs":{"enable_thinking":false},"messages":[{"role":"user","content":"Hi"}]}
+        """
+    let head = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:8123\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: ${body.trim().len()}\r\n\r\n"
+    assert request.to_str()? == "$head${body.trim()}"
+}
+
+test "a health request has no body" {
+    let request = wire.health_request(8123).to_str()?
+    assert request == "GET /health HTTP/1.1\r\nHost: 127.0.0.1:8123\r\nConnection: close\r\n\r\n"
+}
+
+test "any text survives the trip through JSON" {
+    let nasty = "say \"hi\"\\ \r\n\ttab \x00\x01\x1f\x7f </script> h\u{e9}llo \u{1f30a}\u{1f468}\u{200d}\u{1f469} \u{2028}"
+    let request = wire.chat_request(1, [turn(.User, nasty)], wire.ChatOptions { max_tokens: 1, thinking: false })
+    let body = body_of(request)?
+    let sent = std.json.Cursor.new(body).field("messages")?.index(0)?.field("content")?.as_str()?
+    assert sent == nasty
+    // No raw control character may appear inside JSON.
+    for b in std.bytes.of_str(body) { assert b >= 32 }
+}
+
+test "the length counts bytes, not characters" {
+    let request = wire.chat_request(1, [turn(.User, "\u{1f30a}\u{1f30a}\u{1f30a}")], wire.ChatOptions { max_tokens: 1, thinking: false })
+    assert request.to_str()?.contains("\r\nContent-Length: ${body_of(request)?.len()}\r\n")
+}
+
+test "turns keep their order and the model's old thinking stays private" {
+    let answer = domain.ChatMessage { role: .Assistant, text: "Paris.", reasoning: "SECRET PLAN", tokens: 9 }
+    let turns = [turn(.User, "Capital of France?"), answer, turn(.User, "And Spain?")]
+    let body = body_of(wire.chat_request(1, turns, wire.ChatOptions { max_tokens: 1, thinking: true }))?
+    assert !body.contains("SECRET") && !body.contains("reasoning")
+    assert body.contains("\"enable_thinking\":true")
+    let messages = std.json.Cursor.new(body).field("messages")?
+    assert messages.index(0)?.field("role")?.as_str()? == "user"
+    assert messages.index(1)?.field("role")?.as_str()? == "assistant"
+    assert messages.index(1)?.field("content")?.as_str()? == "Paris."
+    assert messages.index(2)?.field("content")?.as_str()? == "And Spain?"
+}

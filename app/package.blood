@@ -1,0 +1,15 @@
+Package {
+    name: "app"
+    version: "0.1.0"
+    entry: "app.main"
+    deps: [
+        Dep { name: "domain", source: .Path { path: "../pkg/domain" } }
+        Dep { name: "engine", source: .Path { path: "../pkg/engine" } }
+        Dep { name: "library", source: .Path { path: "../pkg/library" }, caps: [.Fs] }
+        Dep { name: "store", source: .Path { path: "../pkg/store" }, caps: [.Fs] }
+        Dep { name: "view", source: .Path { path: "../pkg/view" }, allow_ffi: true }
+        Dep { name: "wire", source: .Path { path: "../pkg/wire" } }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+    ]
+}

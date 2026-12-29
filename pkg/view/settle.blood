@@ -1,0 +1,167 @@
+/// Closes Markdown that is still being written. Without this, half a marker shows for one frame and
+/// is gone the next, and a lone "-" under a sentence turns the sentence into a heading for a moment.
+namespace view
+
+/// `text` with its unfinished end made whole: marks that may still become something else are held
+/// back, and open bold, code and link marks in the last paragraph are closed.
+priv fn settle(text: str) -> str {
+    let end = text.len()
+    let line = line_start(text, end)
+    match fence_at(text, line) {
+        // Inside a code block only its closing fence is held back.
+        .Some(f) => if only_byte(text, line, end, f.0) { end = line }
+        .None => if fence_at(text, end) is .Some(_) || only_marks(text, line, end) { end = line }
+    }
+    while end > 0 && is_space(text.byte(end - 1)) { end -= 1 }
+    if fence_at(text, end) is .Some(_) { return text[0..end].clone() }
+    close_marks(text, end)
+}
+
+/// Whether `from..to` is one or more of the byte `b`, spaces aside.
+priv fn only_byte(text: str, from: u64, to: u64, b: u8) -> bool {
+    let seen = false
+    for i in from..to {
+        if text.byte(i) == b { seen = true } else if !is_space(text.byte(i)) { return false }
+    }
+    seen
+}
+
+priv fn is_space(b: u8) -> bool { b == ' ' || b == '\n' || b == '\t' || b == '\r' }
+
+priv fn is_word(b: u8) -> bool { b >= 0x80 || (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') }
+
+priv fn line_start(text: str, end: u64) -> u64 {
+    let i = end
+    while i > 0 && text.byte(i - 1) != '\n' { i -= 1 }
+    i
+}
+
+/// Whether `from..to` holds nothing but characters that open or underline a block.
+priv fn only_marks(text: str, from: u64, to: u64) -> bool {
+    if from == to { return false }
+    let digits: u64 = 0
+    for i in from..to {
+        let b = text.byte(i)
+        if b >= '0' && b <= '9' { digits += 1; continue }
+        let mark = b == '-' || b == '*' || b == '_' || b == '=' || b == '#' || b == '>' || b == '+' || b == '`' || b == '~'
+            || b == '|' || b == ':' || b == ' ' || b == '\t' || (digits > 0 && (b == '.' || b == ')'))
+        if !mark { return false }
+    }
+    // A first line of digits is an answer. Later ones may be the next number of a list.
+    digits == 0 || (from > 0 && digits <= 3)
+}
+
+/// The fence that is open at byte `at`: its character and length.
+priv fn fence_at(text: str, at: u64) -> Option<(u8, u64)> {
+    let open: Option<(u8, u64)> = .None
+    let i: u64 = 0
+    while i < at {
+        let j = i
+        while j < at && (text.byte(j) == ' ' || text.byte(j) == '\t' || text.byte(j) == '>') { j += 1 }
+        let mark = if j < at { text.byte(j) } else { 0 }
+        let k = j
+        while k < at && text.byte(k) == mark { k += 1 }
+        let run = k - j
+        if (mark == '`' || mark == '~') && run >= 3 {
+            match open {
+                .None => open = .Some((mark, run))
+                .Some(f) => if f.0 == mark && run >= f.1 { open = .None }
+            }
+        }
+        while k < at && text.byte(k) != '\n' { k += 1 }
+        i = k + 1
+    }
+    open
+}
+
+/// Where the last paragraph before `end` begins: after a blank line, or at a new list item.
+priv fn paragraph_start(text: str, end: u64) -> u64 {
+    let i = line_start(text, end)
+    while i > 0 {
+        let b = text.byte(i)
+        if b == '-' || b == '*' || b == '+' || b == '#' || (b >= '0' && b <= '9') { return i }
+        let above = line_start(text, i - 1)
+        if above == i - 1 { return i }
+        i = above
+    }
+    0
+}
+
+/// Copies `text[0..end]`, closing the marks its last paragraph leaves open.
+priv fn close_marks(text: str, end: u64) -> str {
+    let start = paragraph_start(text, end)
+    let open: Vec<(u8, u64)> = []
+    let i = start
+    // A leading "* " is a bullet, not emphasis.
+    while i < end && (text.byte(i) == ' ' || text.byte(i) == '>') { i += 1 }
+    if i + 1 < end && text.byte(i) == '*' && text.byte(i + 1) == ' ' { i += 2 }
+    // An open "[label](address": where the bracket is, and where the label ends.
+    let bracket: Option<u64> = .None
+    let label_end: Option<u64> = .None
+    while i < end {
+        let b = text.byte(i)
+        if b == '\\' { i += 2; continue }
+        if b == '[' && label_end is .None { bracket = .Some(i) }
+        if b == ']' && bracket is .Some(_) && label_end is .None {
+            if i + 1 < end && text.byte(i + 1) == '(' { label_end = .Some(i) } else if i + 1 < end { bracket = .None }
+        }
+        if b == ')' && label_end is .Some(_) { bracket = .None; label_end = .None }
+        if b != '*' && b != '`' { i += 1; continue }
+        let j = i
+        while j < end && text.byte(j) == b { j += 1 }
+        let run = j - i
+        if b == '`' {
+            let close = closing_ticks(text, j, end, run)
+            if close is .Some(at) { i = at; continue }
+            if j == end { return finish_marks(text, i, open, "") }
+            return finish_marks(text, end, open, ticks(run))
+        }
+        let after_space = i == start || is_space(text.byte(i - 1))
+        let before_space = j == end || is_space(text.byte(j))
+        let top: u64 = if open.len() > 0 { open[open.len() - 1].1 } else { 0 }
+        if j == end && (open.len() == 0 || after_space || run < top) {
+            // The start of a mark whose other half hasn't arrived.
+            return finish_marks(text, i, open, "")
+        }
+        if open.len() > 0 && !after_space && run >= top { open.truncate(open.len() - 1) } else if !before_space && (i == start || !is_word(text.byte(i - 1))) { open.push((b, run)) }
+        i = j
+    }
+    if bracket is .Some(at) {
+        let out = text[0..at].clone()
+        out.push(text[at + 1..(label_end ?? end)])
+        return finish_marks(out, out.len(), open, "")
+    }
+    finish_marks(text, end, open, "")
+}
+
+/// The byte after the run of exactly `run` backticks that closes one opened before `from`.
+priv fn closing_ticks(text: str, from: u64, end: u64, run: u64) -> Option<u64> {
+    let i = from
+    while i < end {
+        if text.byte(i) != '`' { i += 1; continue }
+        let j = i
+        while j < end && text.byte(j) == '`' { j += 1 }
+        if j - i == run { return .Some(j) }
+        i = j
+    }
+    .None
+}
+
+priv fn ticks(run: u64) -> str {
+    let s = ""
+    for _i in 0..run { s.push("`") }
+    s
+}
+
+priv fn finish_marks(text: str, end: u64, open: [(u8, u64)], tail: str) -> str {
+    let stop = std.num.min<u64>(end, text.len())
+    while stop > 0 && is_space(text.byte(stop - 1)) { stop -= 1 }
+    let out = text[0..stop].clone()
+    out.push(tail)
+    let k = open.len()
+    while k > 0 {
+        k -= 1
+        for _i in 0..open[k].1 { out.push("*") }
+    }
+    out
+}

@@ -1,0 +1,37 @@
+/// Stapes's decisions, with no I/O: messages and engine news go in, state changes and `Effect`s come out.
+/// `main` carries the effects out.
+namespace app
+
+pub enum Effect {
+    StartEngine { model_path: str }
+    StopEngine
+    Ask { conversation: domain.Conversation }
+    HangUp
+    SaveConversation { conversation: domain.Conversation }
+    DeleteConversation { id: u64 }
+    SaveSettings
+    Rescan
+    Copy { text: str }
+    Quit
+}
+
+pub struct Model {
+    pub ui: view.State = view.State {}
+    pub settings: domain.Settings = domain.Settings {}
+    pub effects: Vec<app.Effect> = []
+    /// True while a sent message waits for the engine to finish loading.
+    pub waiting: bool = false
+    pub asked_ms: u64 = 0u64
+    pub first_ms: u64 = 0u64
+    pub pieces: u64 = 0u64
+}
+
+/// Position of the conversation with this id.
+pub fn Model.find(m: app.Model, id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < m.ui.conversations.len() {
+        if m.ui.conversations[i].id == id { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}

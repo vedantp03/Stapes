@@ -1,0 +1,198 @@
+/// The panels that cover the chat: models, and the local server.
+namespace view
+
+priv const SHEET_W: f32 = 540.0
+priv const SHEET_PAD: f32 = 20.0
+priv const FOLDERS: str = "Stapes looks in ~/.stapes/models and in LM Studio's folder."
+
+/// A centred panel over a darkened window. Clicking beside it, or Escape, closes it.
+priv fn sheet(mut v: ui.View<view.Msg>, title: str, rescan: bool, l: Look, h: f32, body: |mut ui.View<view.Msg>| -> ()) {
+    let shade = v.style(ui.Style { bg: .Some(ui.Color.srgb(0, 0, 0, 0.55)), overlay: true, blocks_input: true })
+    v.stack("shade", ui.Box { w: .Fill, h: .Fill, style: shade }) { mut v =>
+        v.on_click(.CloseSheet)
+        v.describe(0, "Close")
+    }
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false })
+    let panel = v.style(ui.Style {
+        bg: .Some(ink(0x201F22)), border: .Some(c_line()), border_w: 1.0, radius: 14.0, overlay: true, blocks_input: true
+        shadow_blur: 40.0, shadow_dy: 14.0, shadow_alpha: 0.5
+    })
+    v.col("layer", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: layer }) { mut v =>
+        v.col("sheet", ui.Box { w: .Fixed(SHEET_W), h: .Fixed(h), style: panel }) { mut v =>
+            v.describe_dialog()
+            // Keys declared under an overlay don't fire, so the sheet has its own.
+            v.key(.Escape, ui.Mods {}, .CloseSheet)
+            v.key(.Char { ch: 'n' }, ui.Mods { cmd: true }, .NewChat)
+            v.row("head", ui.Box { h: .Fixed(54.0), align: .Center, gap: 8.0, pad: ui.Insets { left: SHEET_PAD, top: 0.0, right: 14.0, bottom: 0.0, specified: true } }) { mut v =>
+                line(mut v, "title", title, 20.0, l.title)
+                if rescan { button(mut v, "rescan", "arrow.clockwise", "Rescan", .Quiet, 28.0, true, .RescanModels) }
+                icon_button(mut v, "close", "xmark", "Close", 28.0, 12.0, .CloseSheet)
+            }
+            hairline(mut v, "rule")
+            body(mut v)
+        }
+    }
+}
+
+/// "397 MB" or "4.7 GB", the way Finder counts.
+priv fn size_words(bytes: u64) -> str {
+    if bytes < 1_000_000 { return "${bytes / 1000} KB" }
+    if bytes < 1_000_000_000 { return "${bytes / 1_000_000} MB" }
+    let tenths = bytes / 100_000_000
+    "${tenths / 10}.${tenths % 10} GB"
+}
+
+/// "32K context", counting in 1024s as model makers do.
+priv fn context_words(tokens: u64) -> str {
+    if tokens == 0 { return "" }
+    if tokens < 1024 { "$tokens token context" } else if tokens < 1024 * 1024 { "${tokens / 1024}K context" } else { "${tokens / (1024 * 1024)}M context" }
+}
+
+priv fn model_facts(m: domain.ModelInfo) -> str {
+    let out = ""
+    for part in [one_line(m.quant), if m.size_bytes > 0 { size_words(m.size_bytes) } else { "" }, context_words(m.context_len)] {
+        if part.is_empty() { continue }
+        if !out.is_empty() { out.push("  \u{00B7}  ") }
+        out.push(part)
+    }
+    out
+}
+
+/// A model that can't run, with its reason wrapped to the sheet.
+priv struct Refused { index: u64, reason: str, lines: Vec<Line> }
+
+priv const MODEL_ROW: f32 = 54.0
+priv const REASON_LINE: f32 = 17.0
+
+priv fn refused_height(r: Refused) -> f32 { 36.0 + height_of(r.lines, REASON_LINE) }
+
+priv fn refused_models(s: view.State, mut v: ui.View<view.Msg>) -> Vec<Refused> {
+    let w = measure_widths(mut v)
+    let out: Vec<Refused> = []
+    for i in 0..s.models.len() {
+        if s.models[i].support is .Unsupported { reason } {
+            let text = one_line(reason)
+            learn(mut w, mut v, text)
+            let lines = first_lines(wrap(w, text, [], SMALL_PT, SHEET_W - 2.0 * SHEET_PAD - 24.0), text, 3)
+            out.push(Refused { index: i, reason: move text, lines: move lines })
+        }
+    }
+    out
+}
+
+priv fn draw_models(s: view.State, l: Look, mut v: ui.View<view.Msg>) {
+    let ready = count_ready(s)
+    let refused = refused_models(s, mut v)
+    let rows: f32 = ready.to_f32() * (MODEL_ROW + 2.0) + 20.0
+    if refused.len() > 0 {
+        rows += 34.0
+        for r in refused { rows += refused_height(r) + 2.0 }
+    }
+    let none = s.models.len() == 0
+    let wanted = 55.0 + 39.0 + (if none { 232.0 } else if ready == 0 { rows + 60.0 } else { rows })
+    sheet(mut v, "Models", !none, l, std.num.min<f32>(wanted, v.height() - 60.0)) { mut v =>
+        if none { no_models(mut v, l) } else {
+            v.scroll("list", ui.Box { h: .Fill, gap: 2.0, pad: ui.Insets.xy(10.0, 10.0) }) { mut v =>
+                if ready == 0 {
+                    v.col("why", ui.Box { h: .Fixed(58.0), gap: 3.0, pad: ui.Insets.xy(10.0, 6.0) }) { mut v =>
+                        line(mut v, "head", "None of these can run yet", 18.0, l.button)
+                        line(mut v, "text", "Stapes runs Llama and Qwen3 models. A small Qwen3 is a good start.", 18.0, l.muted)
+                    }
+                }
+                for i in 0..s.models.len() {
+                    if s.models[i].support is .Ready { ready_row(mut v, l, s, i) }
+                }
+                if refused.len() > 0 {
+                    v.row("cannot", ui.Box { h: .Fixed(32.0), align: .End, pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 6.0, specified: true } }) { mut v => line(mut v, "text", "Can't run here", 16.0, l.small_strong) }
+                    for r in refused { refused_row(mut v, l, s.models[r.index], r) }
+                }
+            }
+        }
+        hairline(mut v, "foot_rule")
+        v.row("foot", ui.Box { h: .Fixed(38.0), align: .Center, pad: ui.Insets.xy(SHEET_PAD, 0.0) }) { mut v => line(mut v, "folders", FOLDERS, 16.0, l.small) }
+    }
+}
+
+priv fn no_models(mut v: ui.View<view.Msg>, l: Look) {
+    v.col("none", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 6.0 }) { mut v =>
+        icon(mut v, "icon", "shippingbox", 26.0, c_faint())
+        v.spacer("gap", .Fixed(1.0), .Fixed(4.0))
+        v.text_box("head", "No models found", .Hug, .Hug, l.title)
+        v.text_box("one", "Put a GGUF file in ~/.stapes/models, or download one in LM Studio.", .Hug, .Hug, l.muted)
+        v.text_box("two", "Then press Rescan. Llama and Qwen3 models work.", .Hug, .Hug, l.muted)
+        v.spacer("gap2", .Fixed(1.0), .Fixed(8.0))
+        button(mut v, "again", "arrow.clockwise", "Rescan", .Outline, 30.0, true, .RescanModels)
+    }
+}
+
+priv fn ready_row(mut v: ui.View<view.Msg>, l: Look, s: view.State, i: u64) {
+    let m = s.models[i]
+    let chosen = s.model == .Some(i)
+    let style = row_style(mut v, chosen)
+    let name = model_name(m)
+    v.row_at("model", i, ui.Box { h: .Fixed(MODEL_ROW), gap: 12.0, align: .Center, style, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        v.on_click(.PickModel { index: i })
+        v.describe(if chosen { ui.SELECTED } else { 0 }, name)
+        v.col("words", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            line(mut v, "name", name, 18.0, l.button)
+            line(mut v, "facts", model_facts(m), 16.0, l.small)
+        }
+        if chosen {
+            let (words, color) = engine_words(s)
+            if !(s.engine is .Stopped) { v.text_box("state", words, .Hug, .Hug, type_style(mut v, SMALL_PT, ui.FACE_MEDIUM, color)) }
+            icon(mut v, "check", "checkmark", 13.0, c_rose())
+        }
+    }
+}
+
+priv fn refused_row(mut v: ui.View<view.Msg>, l: Look, m: domain.ModelInfo, r: Refused) {
+    let name = model_name(m)
+    let gray = type_style(mut v, UI_PT, ui.FACE_MEDIUM, c_faint())
+    v.col_at("model", r.index, ui.Box { h: .Fixed(refused_height(r)), pad: ui.Insets.xy(12.0, 7.0) }) { mut v =>
+        v.describe(ui.DISABLED, "$name can't run: ${r.reason}")
+        v.row("name", ui.Box { h: .Fixed(20.0), gap: 10.0, align: .Center }) { mut v =>
+            line(mut v, "text", name, 18.0, gray)
+            if m.size_bytes > 0 { v.text_box("size", size_words(m.size_bytes), .Hug, .Hug, l.small) }
+        }
+        paragraph(mut v, "reason", r.reason, r.lines, REASON_LINE, l.small)
+    }
+}
+
+/// The example is what other apps need: the address, the header and the smallest useful body.
+priv fn curl_example(port: u16) -> str {
+    "curl http://127.0.0.1:$port/v1/chat/completions \\\n  -H 'Content-Type: application/json' \\\n  -d '{\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}]}'"
+}
+
+priv fn draw_server(s: view.State, l: Look, mut v: ui.View<view.Msg>) {
+    let .Ready { port } = s.engine else {
+        sheet(mut v, "Local server", false, l, 55.0 + 84.0) { mut v =>
+            v.col("off", ui.Box { h: .Fill, justify: .Center, gap: 3.0, pad: ui.Insets.xy(SHEET_PAD, 0.0) }) { mut v =>
+                line(mut v, "head", if s.engine is .Starting { "The model is still loading" } else { "The engine isn't running" }, 18.0, l.button)
+                line(mut v, "text", "The address appears here once a model is ready.", 18.0, l.muted)
+            }
+        }
+        return
+    }
+    let address = "http://127.0.0.1:$port/v1"
+    let example = curl_example(port)
+    let w = measure_widths(mut v)
+    let room = SHEET_W - 2.0 * SHEET_PAD
+    let shown = [Span { from: 0, to: example.len(), face: .Mono }]
+    let lines = wrap(w, example, shown, CODE_PT, room - 2.0 * CODE_PAD)
+    let code_h = CODE_HEAD + height_of(lines, CODE_LINE) + CODE_PAD
+    sheet(mut v, "Local server", false, l, 55.0 + 118.0 + code_h + SHEET_PAD) { mut v =>
+        let f = faces(mut v, UI_PT, c_text())
+        v.col("body", ui.Box { h: .Fill, pad: ui.Insets.xy(SHEET_PAD, 16.0) }) { mut v =>
+            line(mut v, "one", "Other apps on this Mac can use the running model through this address.", 19.0, l.muted)
+            line(mut v, "two", "It speaks the OpenAI chat format. Nothing outside this Mac can reach it.", 19.0, l.muted)
+            v.spacer("gap", .Fill, .Fixed(12.0))
+            let box = v.style(ui.Style { bg: .Some(c_well()), border: .Some(c_line()), border_w: 1.0, radius: 9.0 })
+            v.row("address", ui.Box { h: .Fixed(40.0), align: .Center, gap: 8.0, style: box, pad: ui.Insets { left: CODE_PAD, top: 0.0, right: 6.0, bottom: 0.0, specified: true } }) { mut v =>
+                line(mut v, "text", address, 18.0, f.mono)
+                button(mut v, "copy", "doc.on.doc", "Copy", .Quiet, 26.0, true, .CopyText { text: address.clone() })
+            }
+            v.spacer("gap2", .Fill, .Fixed(12.0))
+            v.col("example", ui.Box { h: .Fixed(code_h) }) { mut v => draw_code(mut v, "Try it in Terminal", example, example, lines, f, Seen { y: 0.0, height: 2000.0 }) }
+        }
+    }
+}

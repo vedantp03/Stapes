@@ -1,0 +1,73 @@
+/// Everything the window needs to draw, and every message it can send. `app` owns the reducer.
+namespace view
+
+/// Which panel covers the chat, if any.
+@derive(Copy, Eq, Show)
+pub enum Sheet { None, Models, Server }
+
+/// One message: the conversation's id and the message's place in it.
+@derive(Copy, Eq, Show)
+pub struct Spot {
+    pub chat: u64
+    pub message: u64
+}
+
+/// Where the transcript is scrolled to. A position in another chat counts as `Bottom`.
+@derive(Copy, Eq, Show)
+pub enum Scroll {
+    /// Follows new text.
+    Bottom
+    /// The top of the window sits `offset` points into the message at `spot`, and stays there.
+    At { spot: view.Spot, offset: f32 }
+}
+
+pub struct State {
+    pub conversations: Vec<domain.Conversation> = []
+    /// Index into `conversations`. `None` shows the empty "new chat" screen.
+    pub selected: Option<u64> = .None
+    pub models: Vec<domain.ModelInfo> = []
+    /// Index into `models` of the loaded or chosen model.
+    pub model: Option<u64> = .None
+    pub engine: domain.EngineStatus = .Stopped
+    pub composer: ui.TextField = ui.TextField {}
+    /// True from Send until the reply ends. The last message of the selected chat is being written.
+    pub replying: bool = false
+    /// Conversation id that owns the running reply, so switching chats doesn't misplace it.
+    pub replying_in: u64 = 0u64
+    pub sheet: view.Sheet = .None
+    pub thinking: bool = false
+    /// One-line problem shown above the composer, or empty.
+    pub notice: str = ""
+    /// Conversation id waiting for a second click on Delete.
+    pub confirm_delete: Option<u64> = .None
+    /// `app` stores what `Msg.Scroll` carries here, and goes back to `Bottom` on Send.
+    pub scroll: view.Scroll = .Bottom
+    /// The finished reply whose reasoning is shown in full.
+    pub open_reasoning: Option<view.Spot> = .None
+}
+
+pub enum Msg {
+    NewChat
+    Select { index: u64 }
+    AskDelete { id: u64 }
+    ConfirmDelete { id: u64 }
+    CancelDelete
+    Composer { change: ui.FieldChange }
+    Send
+    Stop
+    CopyText { text: str }
+    OpenSheet { sheet: view.Sheet }
+    CloseSheet
+    PickModel { index: u64 }
+    RescanModels
+    ToggleThinking
+    DismissNotice
+    /// The user scrolled the transcript. Store it in `State.scroll`.
+    Scroll { to: view.Scroll }
+    /// Show all of one reply's reasoning. Closes it when it is already open.
+    ToggleReasoning { spot: view.Spot }
+    /// Sent by `app`, never by the view.
+    Tick
+    SocketReady
+    Quit
+}

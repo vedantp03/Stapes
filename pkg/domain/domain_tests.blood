@@ -1,0 +1,19 @@
+namespace domain
+
+test "speed ignores the time to the first token" {
+    let m = domain.ChatMessage { role: .Assistant, text: "hi", tokens: 101u64, first_token_ms: 500u64, total_ms: 2500u64 }
+    assert m.tokens_per_sec_x10() == 500u64
+}
+
+test "speed is zero when there is nothing to measure" {
+    let one = domain.ChatMessage { role: .Assistant, text: "hi", tokens: 1u64, first_token_ms: 10u64, total_ms: 20u64 }
+    assert one.tokens_per_sec_x10() == 0u64
+    let instant = domain.ChatMessage { role: .Assistant, text: "hi", tokens: 9u64, first_token_ms: 10u64, total_ms: 10u64 }
+    assert instant.tokens_per_sec_x10() == 0u64
+}
+
+test "a conversation survives a JSON round trip" {
+    let c = domain.Conversation { id: 7u64, title: "Tides \"quoted\" \n", updated_ms: 9u64, messages: [domain.ChatMessage { role: .User, text: "héllo 🌊" }] }
+    let back = std.json.decode<domain.Conversation>(std.json.encode(c))?
+    assert back == c
+}

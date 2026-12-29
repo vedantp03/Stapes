@@ -1,0 +1,90 @@
+/// One HTTP exchange with the engine over a socket that never makes the caller wait for a reply.
+namespace engine
+
+const CONNECT_WAIT_NS: i64 = 250_000_000
+const SEND_WAIT_NS: u64 = 250_000_000
+const READ_MAX: u64 = 65_536
+
+pub linear struct Link {
+    /// `.None` when the connection was refused.
+    priv socket: Option<std.os.Fd>
+    priv request: std.bytes.Bytes
+    priv sent: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum Read {
+    /// Bytes were added to the buffer. More may be waiting.
+    Data
+    /// Nothing has arrived yet.
+    Later
+    /// The engine closed the connection, or there never was one.
+    Closed
+}
+
+/// Connects to 127.0.0.1 and sends `request`. Each step waits a quarter of a second at most, and only
+/// if the engine is stuck. Whatever is still unsent then goes out from `read`. A refused connection makes `read` answer `.Closed`.
+pub fn Link.open(port: u16, request: std.bytes.Bytes) -> engine.Link needs { std.sys.Clock, std.sys.Net } {
+    let l = engine.Link { socket: connect(port), request: request.clone(), sent: 0 }
+    let deadline = std.sys.Clock.now() + SEND_WAIT_NS
+    while !l.send_rest() && std.sys.Clock.now() < deadline {
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    l
+}
+
+/// The socket's number, to watch for incoming data, or -1 when the connection was refused.
+pub fn Link.raw_fd(l: engine.Link) -> i32 {
+    match l.socket {
+        .Some(fd) => fd.borrow().raw_fd()
+        .None => -1
+    }
+}
+
+/// Adds what has arrived to the end of `into`, at most 64 KiB a call. Never waits.
+pub fn Link.read(mut l: engine.Link, mut into: std.bytes.Bytes) -> engine.Read needs { std.sys.Net } {
+    let _ = l.send_rest()
+    match l.socket {
+        .None => .Closed
+        .Some(fd) => try {
+            if std.sys.Net.recv_upto(fd, mut into, READ_MAX)? > 0 { .Data } else { .Closed }
+        } catch {
+            std.sys.IoError { kind, .. } => if kind is .WouldBlock { .Later } else { .Closed }
+        }
+    }
+}
+
+pub fn Link.close(move l: engine.Link) needs { std.sys.Net } {
+    let engine.Link { socket, .. } = move l
+    if move socket is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+}
+
+/// Sends as much as the socket takes now. True when nothing is left to send.
+priv fn Link.send_rest(mut l: engine.Link) -> bool needs { std.sys.Net } {
+    let .Some(fd) = l.socket else { return true }
+    try {
+        while l.sent < l.request.len() {
+            l.sent += std.sys.Net.send_from(fd, l.request, l.sent)?
+        }
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .WouldBlock { return false }
+            // The engine hung up early. It may have answered first, so let `read` find out.
+            l.sent = l.request.len()
+            true
+        }
+    }
+}
+
+priv fn connect(port: u16) -> Option<std.os.Fd> needs { std.sys.Net } {
+    try {
+        let wait = std.os.Timespec { sec: 0, nsec: CONNECT_WAIT_NS }
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(wait))?
+        errdefer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.set_nonblocking(fd, true)?
+        .Some(fd)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}

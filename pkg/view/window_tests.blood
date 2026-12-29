@@ -1,0 +1,389 @@
+/// Drives the window the way a person would, and checks the messages that come out.
+namespace view
+
+/// The window's state with a small stand-in for the app's reducer, and every message as text.
+priv struct Desk { s: view.State, sent: Vec<str> = [] }
+
+priv fn desk_draw(d: Desk, mut v: ui.View<view.Msg>) { view.draw(d.s, mut v) }
+
+priv fn desk_on(mut d: Desk, move msg: view.Msg, move cmds: ui.Cmds<view.Msg>) -> ui.Cmds<view.Msg> {
+    d.sent.push(msg_name(msg))
+    match move msg {
+        .Composer { change } => { let _ = d.s.composer.apply_change(change) }
+        .Scroll { to } => d.s.scroll = to
+        .ToggleReasoning { spot } => d.s.open_reasoning = if d.s.open_reasoning == .Some(spot) { .None } else { .Some(spot) }
+        .OpenSheet { sheet } => d.s.sheet = sheet
+        .CloseSheet => d.s.sheet = .None
+        .AskDelete { id } => d.s.confirm_delete = .Some(id)
+        .CancelDelete => d.s.confirm_delete = .None
+        _ => ()
+    }
+    cmds
+}
+
+priv fn msg_name(m: view.Msg) -> str {
+    match m {
+        .NewChat => "new"
+        .Select { index } => "select $index"
+        .AskDelete { id } => "ask $id"
+        .ConfirmDelete { id } => "delete $id"
+        .CancelDelete => "keep"
+        .Composer { .. } => "type"
+        .Send => "send"
+        .Stop => "stop"
+        .CopyText { text } => "copy $text"
+        .OpenSheet { sheet } => match sheet { .Models => "open models", .Server => "open server", .None => "open none" }
+        .CloseSheet => "close"
+        .PickModel { index } => "pick $index"
+        .RescanModels => "rescan"
+        .ToggleThinking => "think"
+        .DismissNotice => "dismiss"
+        .Scroll { to } => if to is .Bottom { "scroll bottom" } else { "scroll" }
+        .ToggleReasoning { spot } => "reasoning ${spot.message}"
+        .Tick => "tick"
+        .SocketReady => "socket"
+        .Quit => "quit"
+    }
+}
+
+priv const WIN_W: f32 = 1080.0
+priv const WIN_H: f32 = 720.0
+
+priv fn open_scene(d: Desk) -> ui.Scene<view.Msg> {
+    let w = ui.Scene.open<view.Msg>(64, WIN_W, WIN_H)
+    w.prefer(.Instant)
+    show(mut w, d)
+    w
+}
+
+priv fn show(mut w: ui.Scene<view.Msg>, d: Desk) {
+    let sh = ui.FakeShell {}
+    w.invalidate()
+    let _ = w.step_with(d, mut sh, ui.OutlineText {}, desk_draw)
+}
+
+/// Presses and releases the mouse in the middle of `id`. False when it isn't on screen.
+priv fn click(mut w: ui.Scene<view.Msg>, mut d: Desk, id: ui.Id) -> bool {
+    let .Some(r) = w.rect_of(id) else { return false }
+    let x = r.x + r.w / 2.0
+    let y = r.y + r.h / 2.0
+    w.input_with(mut d, .Move { x, y }, desk_draw, desk_on)
+    show(mut w, d)
+    w.input_with(mut d, .Down { x, y }, desk_draw, desk_on)
+    w.input_with(mut d, .Up { x, y }, desk_draw, desk_on)
+    show(mut w, d)
+    true
+}
+
+priv fn press(mut w: ui.Scene<view.Msg>, mut d: Desk, key: ui.KeyIn, mods: ui.Mods) {
+    w.input_with(mut d, .Key { key, mods }, desk_draw, desk_on)
+    show(mut w, d)
+}
+
+priv fn window_id() -> ui.Id { ui.key("root").child("window") }
+priv fn side_id() -> ui.Id { window_id().child("sidebar") }
+priv fn chats_id() -> ui.Id { side_id().child("chats") }
+priv fn bar_id() -> ui.Id { window_id().child("main").child("composer").child("bar") }
+priv fn rows_id() -> ui.Id { window_id().child("main").child("transcript").child("rows") }
+priv fn piece_id(message: u64, part: u64) -> ui.Id { rows_id().child("row").index(message * 100_000 + part).child("piece") }
+priv fn sheet_id() -> ui.Id { ui.key("root").child("layer").child("sheet") }
+
+priv fn user_says(text: str) -> domain.ChatMessage { domain.ChatMessage { role: .User, text: text.clone() } }
+priv fn model_says(text: str) -> domain.ChatMessage {
+    domain.ChatMessage { role: .Assistant, text: text.clone(), tokens: 21, first_token_ms: 200, total_ms: 1200 }
+}
+
+priv fn a_model(name: str, support: domain.Support) -> domain.ModelInfo {
+    domain.ModelInfo { path: "/m/$name.gguf", name: name.clone(), arch: "qwen3", quant: "Q4_K_M", size_bytes: 400_000_000, context_len: 40960, support: support.clone() }
+}
+
+priv fn a_desk() -> Desk {
+    Desk { s: view.State {
+        conversations: [
+            domain.Conversation { id: 11, title: "First", updated_ms: 0, messages: [user_says("Hi"), model_says("Hello **you**\n\n```sh\n\tls\n```")] }
+            domain.Conversation { id: 22, title: "Second", updated_ms: 0, messages: [user_says("Yo"), model_says("Hey")] }
+        ]
+        selected: .Some(0)
+        models: [a_model("Good", .Ready), a_model("Bad", .Unsupported { reason: "Wrong kind of weights." }), a_model("Also good", .Ready)]
+        model: .Some(0)
+        engine: .Ready { port: 4242 }
+    } }
+}
+
+test "the sidebar starts, opens and deletes chats, and deleting takes two different clicks" {
+    let d = a_desk()
+    let w = open_scene(d)
+    assert click(mut w, mut d, side_id().child("top").child("new"))
+    let second = chats_id().child("chat").index(22)
+    assert click(mut w, mut d, second)
+    assert d.sent == ["new", "select 1"]
+
+    d.sent.clear()
+    let bin = second.child("delete")
+    let .Some(spot) = w.rect_of(bin) else { assert false; return }
+    assert click(mut w, mut d, bin)
+    assert d.sent == ["ask 22"]
+    let confirm = chats_id().child("confirm").index(22)
+    // A double click on the bin lands on Cancel, never on Delete.
+    let .Some(yes) = w.rect_of(confirm.child("yes")) else { assert false; return }
+    assert yes.x + yes.w < spot.x
+    assert click(mut w, mut d, confirm.child("yes"))
+    assert click(mut w, mut d, confirm.child("no"))
+    assert d.sent == ["ask 22", "delete 22", "keep"]
+    assert w.rect_of(confirm) is .None
+}
+
+test "typing fills the composer, and Enter and the button send it" {
+    let d = a_desk()
+    let w = open_scene(d)
+    assert w.rect_of(view.composer_id()) is .Some(_)
+    w.input_with(mut d, .Focus { id: view.composer_id() }, desk_draw, desk_on)
+    show(mut w, d)
+    press(mut w, mut d, .Enter, ui.Mods {})
+    assert click(mut w, mut d, bar_id().child("send"))
+    assert d.sent == []
+
+    w.input_with(mut d, .Focus { id: view.composer_id() }, desk_draw, desk_on)
+    w.input_with(mut d, .Commit { text: "   " }, desk_draw, desk_on)
+    show(mut w, d)
+    press(mut w, mut d, .Enter, ui.Mods {})
+    assert d.sent == ["type"]
+
+    w.input_with(mut d, .Commit { text: "What is a heart?" }, desk_draw, desk_on)
+    show(mut w, d)
+    assert d.s.composer.value == "   What is a heart?"
+    press(mut w, mut d, .Enter, ui.Mods {})
+    assert click(mut w, mut d, bar_id().child("send"))
+    assert d.sent == ["type", "type", "send", "send"]
+}
+
+test "while a reply is written the button and Escape stop it, and Enter doesn't send" {
+    let d = a_desk()
+    d.s.replying = true
+    d.s.replying_in = 11
+    d.s.composer.set("next question")
+    let w = open_scene(d)
+    w.input_with(mut d, .Focus { id: view.composer_id() }, desk_draw, desk_on)
+    show(mut w, d)
+    press(mut w, mut d, .Enter, ui.Mods {})
+    assert d.sent == []
+    assert click(mut w, mut d, bar_id().child("send"))
+    // Changing the thinking switch would restart the engine and lose the reply.
+    assert click(mut w, mut d, bar_id().child("think"))
+    w.input_with(mut d, .Focus { id: view.composer_id() }, desk_draw, desk_on)
+    press(mut w, mut d, .Escape, ui.Mods {})
+    assert d.sent == ["stop", "stop"]
+}
+
+test "keys work while the composer has focus" {
+    let d = a_desk()
+    let w = open_scene(d)
+    w.input_with(mut d, .Focus { id: view.composer_id() }, desk_draw, desk_on)
+    show(mut w, d)
+    press(mut w, mut d, .Char { ch: 'n' }, ui.Mods { cmd: true })
+    press(mut w, mut d, .Escape, ui.Mods {})
+    assert d.sent == ["new"]
+    d.s.sheet = .Models
+    d.s.replying = true
+    show(mut w, d)
+    // With a sheet over a running reply, Escape closes the sheet and leaves the reply alone.
+    press(mut w, mut d, .Char { ch: 'n' }, ui.Mods { cmd: true })
+    press(mut w, mut d, .Escape, ui.Mods {})
+    assert d.sent == ["new", "new", "close"]
+    d.s.confirm_delete = .Some(22)
+    show(mut w, d)
+    press(mut w, mut d, .Escape, ui.Mods {})
+    press(mut w, mut d, .Escape, ui.Mods {})
+    assert d.sent == ["new", "new", "close", "keep", "stop"]
+}
+
+test "only models that can run can be picked" {
+    let d = a_desk()
+    let w = open_scene(d)
+    assert click(mut w, mut d, side_id().child("bottom").child("model"))
+    assert d.sent == ["open models"]
+    d.sent.clear()
+    let row = sheet_id().child("list").child("model")
+    assert click(mut w, mut d, row.index(1))
+    assert d.sent == []
+    assert click(mut w, mut d, row.index(2))
+    assert click(mut w, mut d, sheet_id().child("head").child("rescan"))
+    assert click(mut w, mut d, sheet_id().child("head").child("close"))
+    assert d.sent == ["pick 2", "rescan", "close"]
+    assert w.rect_of(sheet_id()) is .None
+}
+
+test "a click beside a sheet closes it and doesn't reach the chat under it" {
+    let d = a_desk()
+    d.s.sheet = .Models
+    let w = open_scene(d)
+    assert click(mut w, mut d, chats_id().child("chat").index(22))
+    assert d.sent == ["close"]
+}
+
+test "the server address shows only when the engine is ready" {
+    let d = a_desk()
+    let w = open_scene(d)
+    assert click(mut w, mut d, side_id().child("bottom").child("server"))
+    let body = sheet_id().child("body")
+    assert click(mut w, mut d, body.child("address").child("copy"))
+    assert click(mut w, mut d, body.child("example").child("code").child("head").child("copy"))
+    assert d.sent == ["open server", "copy http://127.0.0.1:4242/v1", "copy ${curl_example(4242)}"]
+    d.s.engine = .Failed { message: "gone" }
+    show(mut w, d)
+    assert w.rect_of(body) is .None
+    assert w.rect_of(side_id().child("bottom").child("server")) is .None
+}
+
+test "Copy gives the reply and the code exactly as the model wrote them" {
+    let d = a_desk()
+    let w = open_scene(d)
+    assert click(mut w, mut d, piece_id(1, 1).child("code").child("head").child("copy"))
+    assert click(mut w, mut d, piece_id(1, 2).child("foot").child("copy"))
+    assert d.sent == ["copy \tls\n", "copy Hello **you**\n\n```sh\n\tls\n```"]
+}
+
+test "a notice can be dismissed, and an empty one takes no room" {
+    let d = a_desk()
+    let w = open_scene(d)
+    let notice = window_id().child("main").child("composer").child("notice")
+    assert w.rect_of(notice) is .None
+    d.s.notice = "The engine stopped."
+    show(mut w, d)
+    assert click(mut w, mut d, notice.child("close"))
+    assert d.sent == ["dismiss"]
+}
+
+test "reply numbers read as plain words" {
+    assert facts_of(model_says("x")) == "20.0 tokens per second  \u{00B7}  first token after 200 ms"
+    assert facts_of(domain.ChatMessage { role: .Assistant, text: "x", tokens: 1, first_token_ms: 2_345, stopped: true }) == "first token after 2.3 s  \u{00B7}  stopped"
+    assert facts_of(domain.ChatMessage { role: .Assistant, text: "x", stopped: true }) == "Stopped"
+    assert size_words(396_705_472) == "396 MB" && size_words(6_725_899_104) == "6.7 GB" && size_words(900) == "0 KB"
+    assert context_words(40960) == "40K context" && context_words(0) == "" && context_words(1_048_576) == "1M context"
+}
+
+/// Forty short turns, far taller than the window.
+priv fn long_desk() -> Desk {
+    let d = a_desk()
+    d.s.conversations[0].messages.clear()
+    for i in 0..40u64 {
+        d.s.conversations[0].messages.push(user_says("Question $i"))
+        d.s.conversations[0].messages.push(model_says("Answer $i.\n\nWith a second paragraph."))
+    }
+    d
+}
+
+priv fn wheel(mut w: ui.Scene<view.Msg>, mut d: Desk, dy: f32) {
+    w.input_with(mut d, .Wheel { x: 640.0, y: 300.0, dy }, desk_draw, desk_on)
+    show(mut w, d)
+}
+
+priv fn top_of(w: ui.Scene<view.Msg>, id: ui.Id) -> f32 { if w.rect_of(id) is .Some(r) { r.y } else { -9999.0 } }
+
+test "new text is followed at the end, and left alone when scrolled up" {
+    let d = long_desk()
+    let w = open_scene(d)
+    let last = piece_id(79, 2)
+    let at_rest = top_of(w, last)
+    assert at_rest > 0.0
+    d.s.conversations[0].messages[79].text.push("\n\nOne more paragraph.")
+    show(mut w, d)
+    // The end of the reply is still where the end was.
+    assert top_of(w, piece_id(79, 3)) == at_rest
+
+    wheel(mut w, mut d, -300.0)
+    assert d.s.scroll is .At { .. }
+    let .Some(seen) = w.rect_of(piece_id(74, 0)) else { assert false; return }
+    for _i in 0..30u64 { d.s.conversations[0].messages[79].text.push("\n\nStill writing.") }
+    show(mut w, d)
+    assert top_of(w, piece_id(74, 0)) == seen.y
+
+    // The button goes back to the end and follows again.
+    assert click(mut w, mut d, window_id().child("main").child("transcript").child("latest").child("jump"))
+    assert d.s.scroll is .Bottom
+    assert top_of(w, piece_id(79, 33)) == at_rest
+}
+
+test "the wheel moves by what it says, stops at both ends and reaches every message" {
+    let d = long_desk()
+    let w = open_scene(d)
+    let before = top_of(w, piece_id(78, 0))
+    wheel(mut w, mut d, -50.0)
+    assert (top_of(w, piece_id(78, 0)) - before - 50.0).abs() < 0.6
+    wheel(mut w, mut d, 50.0)
+    assert d.s.scroll is .Bottom
+
+    let seen: Vec<bool> = []
+    for _i in 0..80u64 { seen.push(false) }
+    let turns: u64 = 0
+    while turns < 60 {
+        for m in 0..80u64 { if w.rect_of(piece_id(m, 0)) is .Some(_) { seen[m] = true } }
+        wheel(mut w, mut d, -200.0)
+        turns += 1
+    }
+    for m in 0..80u64 { assert seen[m] }
+    // At the very top the first message sits under its margin, however hard the wheel is spun.
+    assert top_of(w, piece_id(0, 0)) == 28.0
+    wheel(mut w, mut d, -5000.0)
+    assert top_of(w, piece_id(0, 0)) == 28.0
+    for _i in 0..40u64 { wheel(mut w, mut d, 1000.0) }
+    assert d.s.scroll is .Bottom
+}
+
+test "a scroll position from another chat, or past the end, is harmless" {
+    let d = long_desk()
+    d.s.scroll = .At { spot: view.Spot { chat: 22, message: 3 }, offset: 40.0 }
+    let w = open_scene(d)
+    let rest = top_of(w, piece_id(79, 2))
+    d.s.scroll = .At { spot: view.Spot { chat: 11, message: 999 }, offset: 40.0 }
+    show(mut w, d)
+    assert top_of(w, piece_id(79, 2)) == rest
+    d.s.scroll = .At { spot: view.Spot { chat: 11, message: 79 }, offset: 90000.0 }
+    show(mut w, d)
+    assert top_of(w, piece_id(79, 2)) == rest
+}
+
+test "a short chat starts at the top and doesn't scroll" {
+    let d = a_desk()
+    let w = open_scene(d)
+    assert top_of(w, piece_id(0, 0)) == 28.0
+    wheel(mut w, mut d, -200.0)
+    wheel(mut w, mut d, 200.0)
+    assert d.sent == []
+}
+
+test "long reasoning is shortened once the answer is there, and opens on a click" {
+    let d = a_desk()
+    for i in 0..20u64 { d.s.conversations[0].messages[1].reasoning.push("Step $i of the thinking.\n") }
+    let w = open_scene(d)
+    let thoughts = piece_id(1, 0).child("thoughts")
+    let .Some(short) = w.rect_of(thoughts) else { assert false; return }
+    assert click(mut w, mut d, thoughts.child("inner").child("head").child("toggle"))
+    assert d.sent == ["reasoning 1"]
+    // Opening it pushes the start of the reply up, so look at it from the start of the chat.
+    d.s.scroll = .At { spot: view.Spot { chat: 11, message: 0 }, offset: 0.0 }
+    show(mut w, d)
+    let .Some(tall) = w.rect_of(thoughts) else { assert false; return }
+    assert tall.h == THOUGHT_HEAD + 20.0 * THOUGHT_LINE && short.h == THOUGHT_HEAD + 3.0 * THOUGHT_LINE
+}
+
+test "every state draws at the smallest window and with nothing in it" {
+    let d = Desk { s: view.State {} }
+    let w = ui.Scene.open<view.Msg>(64, 760.0, 480.0)
+    show(mut w, d)
+    d.s.selected = .Some(9)
+    d.s.model = .Some(9)
+    d.s.replying = true
+    d.s.confirm_delete = .Some(1)
+    for sheet in [view.Sheet.None, view.Sheet.Models, view.Sheet.Server] {
+        d.s.sheet = sheet
+        show(mut w, d)
+    }
+    d.s = long_desk().s
+    d.s.conversations[0].title = "\n\t"
+    d.s.conversations[0].messages.push(model_says(TRICKY))
+    d.s.conversations[0].messages.push(domain.ChatMessage { role: .Assistant, text: "" })
+    d.s.conversations[0].messages.push(domain.ChatMessage { role: .User, text: "" })
+    show(mut w, d)
+    assert w.rect_of(rows_id()) is .Some(_)
+}

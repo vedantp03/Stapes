@@ -1,0 +1,269 @@
+/// The window loop: feeds messages to `update`, then carries out the effects it asked for.
+namespace app
+
+/// What the open connection is for.
+@derive(Copy, Eq)
+enum Purpose { Health, Chat }
+
+/// The running engine and the one connection to it.
+linear struct Wires {
+    engine: Option<engine.Engine>
+    link: Option<engine.Link>
+    purpose: Purpose
+    decoder: wire.Decoder
+    /// The connection was opened after the last turn. Its descriptor number may be a reused one, and
+    /// `Shell.fd` needs one turn without that number before it will watch the new connection.
+    fresh: bool = false
+    /// The composer has been given the cursor since the window opened.
+    greeted: bool = false
+}
+
+/// Where this run keeps its files and finds its engine.
+struct Places { root: str, home: str, program: str }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } { run() }
+}
+
+fn now_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000i64).to_u64() }
+
+/// `fresh`, so that the first turn ends at once and the loop can put the cursor in the composer.
+fn no_wires() -> Wires { Wires { engine: .None, link: .None, purpose: .Health, decoder: wire.Decoder.new(), fresh: true } }
+
+fn find_places() -> Places needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let home = std.sys.Env.var("HOME") ?? "."
+    let root = std.path.join(home, ".stapes")
+    // Chats and the engine's log are private, so the folder is owner-only from the start.
+    if !(std.sys.Fs.exists(root) ?? false) { let _ = try std.sys.Fs.create_dir_mode(root, 0o700u32) }
+    Places { root, home, program: engine_program() }
+}
+
+/// The engine ships inside the app, next to its other resources. `STAPES_ENGINE` overrides it.
+fn engine_program() -> str needs { std.sys.Env, std.sys.Process } {
+    if std.sys.Env.var("STAPES_ENGINE") is .Some(p) { return p }
+    let me = std.sys.Process.self_path() catch { _ => return "llama-blood-server" }
+    let folder = std.path.parent(me) catch { _ => return "llama-blood-server" }
+    std.path.normalize(std.path.join(folder, "../Resources/llama-blood-server"))
+}
+
+priv fn run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Process, ui.WindowHost } {
+    let places = find_places()
+    let m = app.Model {}
+    restore(mut m, places)
+    let w = no_wires()
+    let r = ui.app.Runner.open<ui.app.Main, view.Msg>()
+    while turn(mut m, mut w, places, mut r) {}
+    r.close()
+    shut_down(move w)
+    0u8
+}
+
+/// One turn of the window: sleeps until something happens, tells `update`, then carries out what it
+/// asked for. Returns false when the app should close.
+fn turn(mut m: app.Model, mut w: Wires, places: Places, mut r: ui.app.Runner<ui.app.Main, view.Msg>) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, ui.WindowHost } {
+    let fd = watched(w)
+    let every = poll_every(m, w)
+    w.fresh = false
+    let news = false
+    let open = r.next(
+        mut m,
+        { _, mut sh =>
+            sh.window_with(ui.app.MAIN, "Stapes", window_spec())
+            if fd is .Some(n) { sh.fd(n, .SocketReady) }
+            if every is .Some(d) { sh.every("poll", d, .Tick) }
+        },
+        { _, s, mut v => view.draw(s.ui, mut v) },
+        { mut s, move msg, mut cmds =>
+            // Ready to type at launch and in a new chat, without a click.
+            if !w.greeted || msg is .NewChat { cmds.focus(view.composer_id()) }
+            w.greeted = true
+            match msg {
+                .SocketReady => news = true
+                .Tick => news = true
+                _ => app.update(mut s, move msg, now_ms())
+            }
+        },
+    )
+    if news { poll(mut m, mut w, places) }
+    carry_out(mut m, mut w, places, mut r) && open
+}
+
+/// The connection to watch this turn, if there is one that can be watched.
+priv fn watched(w: Wires) -> Option<i32> {
+    if w.fresh { return .None }
+    let .Some(l) = w.link else { return .None }
+    if l.raw_fd() < 0i32 { .None } else { .Some(l.raw_fd()) }
+}
+
+/// How often to look at the engine without being woken by it. Nothing runs while no engine does.
+priv fn poll_every(m: app.Model, w: Wires) -> Option<std.time.Duration> {
+    if w.fresh { return .Some(std.time.millis(5i64)) }
+    if m.ui.engine is .Starting || m.ui.replying { return .Some(std.time.millis(100i64)) }
+    if w.engine is .Some(_) { return .Some(std.time.millis(1000i64)) }
+    .None
+}
+
+fn window_spec() -> ui.app.WindowSpec {
+    ui.app.WindowSpec { kind: .Standard { initial_size: ui.app.Size.new(1080.0, 720.0), min: .Some(ui.app.Size.new(760.0, 480.0)) } }
+}
+
+/// Loads saved chats and settings, and finds the models on this Mac.
+fn restore(mut m: app.Model, places: Places) needs { std.sys.Clock, std.sys.Fs } {
+    let saved = store.load(places.root)
+    m.settings = saved.settings
+    m.ui.conversations = saved.conversations
+    m.ui.thinking = m.settings.thinking
+    if saved.skipped > 0u64 { m.ui.notice = "${saved.skipped} saved chats couldn't be read. Their files were left alone." }
+    rescan(mut m, places)
+}
+
+priv fn rescan(mut m: app.Model, places: Places) needs { std.sys.Clock, std.sys.Fs } {
+    let dirs = library.default_dirs(places.home)
+    dirs.append_cloned(m.settings.extra_model_dirs)
+    app.set_models(mut m, library.scan(dirs), now_ms())
+}
+
+/// Notices an engine that has stopped by itself. Returns true when it has.
+priv fn engine_gone(mut m: app.Model, mut w: Wires) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process } {
+    if std.mem.replace(mut w.engine, .None) is .Some(taken) {
+        let e = move taken
+        let died = e.exited()
+        set_engine(mut w, .Some(move e))
+        if died is .Some(reason) {
+            hang_up(mut w)
+            drop_engine(mut w)
+            app.engine_exited(mut m, reason, now_ms())
+            return true
+        }
+    }
+    false
+}
+
+/// Reads whatever the connection has.
+fn poll(mut m: app.Model, mut w: Wires, places: Places) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process } {
+    if engine_gone(mut m, mut w) { return }
+    if w.link is .None && m.ui.engine is .Starting {
+        if w.engine is .Some(e) { dial(mut w, e.port(), wire.health_request(e.port()), .Health) }
+    }
+    read_link(mut m, mut w)
+}
+
+priv fn read_link(mut m: app.Model, mut w: Wires) needs { std.sys.Clock, std.sys.Net, std.sys.Process } {
+    let events: Vec<wire.Event> = []
+    let bytes = std.bytes.Bytes.new()
+    let closed = false
+    if std.mem.replace(mut w.link, .None) is .Some(taken) {
+        let l = move taken
+        loop {
+            bytes.clear()
+            match l.read(mut bytes) {
+                .Data => w.decoder.feed(bytes.view_of(), mut events)
+                .Later => break
+                .Closed => {
+                    w.decoder.finish(mut events)
+                    closed = true
+                    break
+                }
+            }
+        }
+        set_link(mut w, .Some(move l))
+    }
+    let purpose = w.purpose
+    let over = closed
+    for e in events { if e is .Done { .. } || e is .Failed { .. } { over = true } }
+    if over { hang_up(mut w) }
+    match purpose {
+        .Health => {
+            let healthy = false
+            for e in events { if e is .Done { .. } { healthy = true } }
+            // Another program could have taken the port while the model loaded, and chats are private.
+            if healthy && w.engine is .Some(e) && e.listening() { app.engine_ready(mut m, e.port(), now_ms()) }
+        }
+        .Chat => for e in events { app.reply_event(mut m, e.clone(), now_ms()) }
+    }
+}
+
+priv fn dial(mut w: Wires, port: u16, request: std.bytes.Bytes, purpose: Purpose) needs { std.sys.Clock, std.sys.Net } {
+    hang_up(mut w)
+    w.decoder = wire.Decoder.new()
+    w.purpose = purpose
+    set_link(mut w, .Some(engine.Link.open(port, request)))
+    w.fresh = true
+}
+
+/// Puts a connection in place, closing any earlier one.
+priv fn set_link(mut w: Wires, move next: Option<engine.Link>) needs { std.sys.Net } {
+    let old = std.mem.replace(mut w.link, move next)
+    if move old is .Some(l) { l.close() }
+}
+
+/// Puts an engine in place, stopping any earlier one.
+priv fn set_engine(mut w: Wires, move next: Option<engine.Engine>) needs { std.sys.Process, std.sys.Clock } {
+    let old = std.mem.replace(mut w.engine, move next)
+    if move old is .Some(e) { e.stop() }
+}
+
+priv fn hang_up(mut w: Wires) needs { std.sys.Net } { set_link(mut w, .None) }
+
+priv fn drop_engine(mut w: Wires) needs { std.sys.Process, std.sys.Clock } { set_engine(mut w, .None) }
+
+fn shut_down(move w: Wires) needs { std.sys.Net, std.sys.Process, std.sys.Clock } {
+    hang_up(mut w)
+    drop_engine(mut w)
+    let Wires { engine: e, link: l, .. } = move w
+    if move e is .Some(x) { x.stop() }
+    if move l is .Some(x) { x.close() }
+}
+
+/// Carries out the queued effects in order. Returns false when the app should quit.
+fn carry_out(mut m: app.Model, mut w: Wires, places: Places, mut r: ui.app.Runner<ui.app.Main, view.Msg>) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, ui.WindowHost } {
+    if m.effects.is_empty() { return true }
+    let todo = std.mem.replace(mut m.effects, [])
+    let stay = true
+    for e in todo {
+        match e {
+            .StartEngine { model_path } => {
+                hang_up(mut w)
+                drop_engine(mut w)
+                let cfg = engine.Config {
+                    program: places.program.clone()
+                    model_path: model_path.clone()
+                    context_tokens: m.settings.context_tokens
+                    reply_tokens: m.settings.max_reply_tokens
+                    thinking: m.settings.thinking || !can_think(m, model_path)
+                    log_path: std.path.join(places.root, "engine.log")
+                }
+                set_engine(mut w, .Some(engine.Engine.start(cfg)))
+            }
+            .StopEngine => {
+                hang_up(mut w)
+                drop_engine(mut w)
+            }
+            .Ask { conversation } => {
+                // An engine that has just died no longer holds its port, so look before sending a chat to it.
+                if !engine_gone(mut m, mut w) && m.ui.engine is .Ready { port } {
+                    let opts = wire.ChatOptions { max_tokens: m.settings.max_reply_tokens, thinking: m.settings.thinking }
+                    dial(mut w, port, wire.chat_request(port, conversation.messages, opts), .Chat)
+                }
+            }
+            .HangUp => hang_up(mut w)
+            .SaveConversation { conversation } => report(mut m, "This chat couldn't be saved", try store.save_conversation(places.root, conversation))
+            .DeleteConversation { id } => report(mut m, "The chat's file couldn't be deleted", try store.delete_conversation(places.root, id))
+            .SaveSettings => report(mut m, "Settings couldn't be saved", try store.save_settings(places.root, m.settings))
+            .Rescan => rescan(mut m, places)
+            .Copy { text } => { let _ = r.with_window(ui.app.MAIN) { mut win => let _ = win.clipboard_write(text) } }
+            .Quit => stay = false
+        }
+    }
+    r.invalidate(ui.app.MAIN)
+    stay
+}
+
+/// Only Qwen3 models can think. The engine refuses to start others when told not to.
+priv fn can_think(m: app.Model, path: str) -> bool {
+    m.ui.models.any { x => x.path == path && x.arch == "qwen3" }
+}
+
+priv fn report(mut m: app.Model, what: str, res: Result<(), std.sys.IoError>) {
+    if res is .Err(e) { m.ui.notice = "${what}: ${std.text.show(e)}" }
+}

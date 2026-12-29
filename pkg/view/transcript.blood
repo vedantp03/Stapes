@@ -1,0 +1,341 @@
+/// The conversation. The app keeps the scroll position, so new text can be followed while the
+/// reader is at the end and left alone while they are reading further up.
+namespace view
+
+/// Rows laid out around what is on screen, with their positions in points.
+priv struct Window {
+    rows: Vec<Row> = []
+    /// How far each laid out message starts below the first row.
+    starts: Vec<f32> = []
+    /// The first message laid out.
+    first: u64 = 0
+    total: f32 = 0.0
+    /// How far the top of the screen is below the first row.
+    top: f32 = 0.0
+    /// The furthest `top` can go. Not above 0 when everything fits.
+    most: f32 = 0.0
+    reaches_end: bool = false
+}
+
+/// Space under the last row.
+priv const END_PAD: f32 = 10.0
+/// Points laid out beyond the screen, so one flick of the wheel always has somewhere to go.
+priv const BEYOND: f32 = 1400.0
+
+priv fn put_message(mut win: Window, st: Stack) {
+    win.starts.push(win.total)
+    win.total += st.h
+    for r in st.rows { win.rows.push(r.clone()) }
+}
+
+/// Lays out the messages near `scroll` in a space `height` points tall.
+priv fn open_window(mut w: Widths, mut v: ui.View<view.Msg>, c: domain.Conversation, scroll: view.Scroll, set: Setting, height: f32) -> Window {
+    let n = c.messages.len()
+    let win = Window {}
+    if n == 0 { return win }
+    let at: u64 = n
+    let offset: f32 = 0.0
+    if scroll is .At { spot, offset: o } {
+        if spot.chat == c.id && spot.message < n { at = spot.message; offset = o }
+    }
+    let before: Vec<Stack> = []
+    let above: f32 = 0.0
+    let need = BEYOND + height
+    let i = at
+    while i > 0 && above < need {
+        i -= 1
+        let st = lay_message(mut w, mut v, c.messages[i], i, set)
+        above += st.h
+        before.push(move st)
+    }
+    win.first = i
+    for k in 0..before.len() { put_message(mut win, before[before.len() - 1 - k]) }
+    let j = at
+    while j < n && win.total - above - offset < need {
+        put_message(mut win, lay_message(mut w, mut v, c.messages[j], j, set))
+        j += 1
+    }
+    win.reaches_end = j == n
+    win.most = win.total + (if win.reaches_end { END_PAD } else { 0.0 }) - height
+    win.top = if at == n { win.most } else { std.num.min<f32>(above + offset, win.most) }
+    // A short conversation starts at the top of the window rather than hanging from the bottom.
+    if win.first == 0 { win.top = std.num.max<f32>(win.top, 0.0) }
+    win
+}
+
+/// Whether the end of the conversation is on screen.
+priv fn at_end(win: Window) -> bool { win.reaches_end && win.top >= win.most - 1.0 }
+
+/// The scroll position `by` points further down, or up when negative.
+priv fn moved(win: Window, chat: u64, by: f32) -> view.Scroll {
+    let to = std.num.max<f32>(win.top + by, 0.0)
+    if win.starts.len() == 0 || (to >= win.most - 1.0 && win.reaches_end) { return .Bottom }
+    let k = win.starts.len() - 1
+    while k > 0 && win.starts[k] > to { k -= 1 }
+    .At { spot: view.Spot { chat, message: win.first + k }, offset: to - win.starts[k] }
+}
+
+/// The styles a message is drawn in.
+@derive(Copy)
+priv struct Faces {
+    body: ui.StyleId
+    strong: ui.StyleId
+    slant: ui.StyleId
+    code: ui.StyleId
+    /// The grey box behind inline code.
+    chip: ui.StyleId
+    mono: ui.StyleId
+    faint: ui.StyleId
+}
+
+priv fn faces(mut v: ui.View<view.Msg>, pt: f32, color: ui.Color) -> Faces {
+    Faces {
+        body: type_style(mut v, pt, ui.FACE_REGULAR, color)
+        strong: type_style(mut v, pt, ui.FACE_SEMIBOLD, c_text())
+        slant: type_style(mut v, pt, ui.FACE_MEDIUM, color)
+        code: type_style(mut v, pt * CHIP_SCALE, ui.FACE_MONO, c_text())
+        chip: v.style(ui.Style { bg: .Some(ink(0x2B2A2E)), radius: 5.0 })
+        mono: type_style(mut v, CODE_PT, ui.FACE_MONO, ink(0xDAD7DB))
+        faint: type_style(mut v, pt, ui.FACE_REGULAR, c_faint())
+    }
+}
+
+priv fn face_style(f: Faces, face: Face) -> ui.StyleId {
+    match face { .Body => f.body, .Strong => f.strong, .Emphasis => f.slant, .Code => f.code, .Mono => f.mono, .Faint => f.faint }
+}
+
+/// Which part of the screen a row is drawn for: its own top, and the height of the screen.
+@derive(Copy)
+priv struct Seen { y: f32, height: f32 }
+
+/// Draws only the lines on screen, in a box tall enough for all of them.
+priv fn rich_lines(mut v: ui.View<view.Msg>, key: str, text: str, lines: Vec<Line>, line_h: f32, f: Faces, rtl: bool, seen: Seen) {
+    let n = lines.len()
+    let from = std.num.min<u64>(((0.0 - seen.y) / line_h - 2.0).to_u64(), n)
+    let to = std.num.min<u64>(((seen.height - seen.y) / line_h + 3.0).to_u64(), n)
+    v.col(key, ui.Box { h: .Fixed(height_of(lines, line_h)) }) { mut v =>
+        if from > 0 { v.spacer("above", .Fill, .Fixed(from.to_f32() * line_h)) }
+        for i in from..to { rich_line(mut v, i, text, lines[i], line_h, f, rtl) }
+    }
+}
+
+priv fn rich_line(mut v: ui.View<view.Msg>, i: u64, text: str, l: Line, line_h: f32, f: Faces, rtl: bool) {
+    v.row_ix(i, ui.Box { h: .Fixed(line_h), align: .Center, justify: if rtl { .End } else { .Start } }) { mut v =>
+        let n = l.segs.len()
+        for k in 0..n {
+            let s = l.segs[if rtl { n - 1 - k } else { k }]
+            let t: view str = text[s.from..s.to]
+            if l.cut {
+                v.text_box("s$k", "$t \u{2026}", .Fill, .Fixed(line_h), face_style(f, s.face))
+            } else if s.face is .Code {
+                v.row_at("chip", k, ui.Box { w: .Hug, h: .Fixed(line_h - 4.0), align: .Center, style: f.chip, pad: ui.Insets.xy(CHIP_PAD, 0.0) }) { mut v =>
+                    v.text_box("code", t, .Hug, .Hug, f.code)
+                }
+            } else if rtl {
+                // A leading mark tells the text system which way the line reads.
+                v.text_box("s$k", "\u{200F}$t", .Hug, .Hug, face_style(f, s.face))
+            } else {
+                v.text_box("s$k", t, .Hug, .Hug, face_style(f, s.face))
+            }
+        }
+    }
+}
+
+priv fn draw_transcript(s: view.State, c: domain.Conversation, mut v: ui.View<view.Msg>, width: f32, height: f32) {
+    let column = std.num.min<f32>(COLUMN_W, width - 2.0 * 28.0)
+    let side = ((width - column) / 2.0).floor()
+    let live: Option<u64> = if s.replying && s.replying_in == c.id && c.messages.len() > 0 { .Some(c.messages.len() - 1) } else { .None }
+    let set = Setting { chat: c.id, width: column, live, loading: s.engine is .Starting, open: s.open_reasoning }
+    let w = measure_widths(mut v)
+    let win = open_window(mut w, mut v, c, s.scroll, set, height)
+    let body = faces(mut v, BASE_PT, c_text())
+
+    // Only the rows that touch the screen are drawn.
+    let from: u64 = 0
+    let y: f32 = 0.0 - win.top
+    while from < win.rows.len() && y + win.rows[from].h < 0.0 { y += win.rows[from].h; from += 1 }
+    let to = from
+    let bottom = y
+    while to < win.rows.len() && bottom < height { bottom += win.rows[to].h; to += 1 }
+    let count = to - from
+
+    v.stack("transcript", ui.Box { w: .Fixed(width), h: .Fixed(height) }) { mut v =>
+        let at = ui.ListAt { first: 0, end: count, anchor: 0, top: y, sticky: .None, count }
+        v.list("rows", ui.Box { w: .Fill, h: .Fill }, at) { mut v =>
+            let row_y = y
+            for i in from..to {
+                let r = win.rows[i]
+                let pad = ui.Insets { left: side, top: r.gap, right: 0.0, bottom: 0.0, specified: true }
+                let seen = Seen { y: row_y + r.gap, height }
+                v.row_at("row", r.message * 100_000 + r.part, ui.Box { w: .Fill, h: .Fixed(r.h), pad }) { mut v =>
+                    v.col("piece", ui.Box { w: .Fixed(column), h: .Fixed(r.h - r.gap) }) { mut v =>
+                        draw_piece(mut v, r, body, column, seen, c.id)
+                    }
+                }
+                row_y += r.h
+            }
+        }
+        if !at_end(win) {
+            // Text fades out above the composer instead of being cut through.
+            let clear = c_bg().with_alpha(0.0)
+            let fade = v.style(ui.Style { gradient: .Some(ui.Gradient { from: clear, to: c_bg(), vertical: true }), blocks_input: false })
+            v.col("edge", ui.Box { w: .Fill, h: .Fill, justify: .End }) { mut v => v.rect("fade", ui.Box { w: .Fill, h: .Fixed(28.0), style: fade }) }
+            v.col("latest", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 12.0, specified: true } }) { mut v =>
+                jump_button(mut v)
+            }
+        }
+    }
+    let chat = c.id
+    v.on_input { move ev =>
+        match ev.kind {
+            .Wheel { dy, .. } => if win.most <= 0.0 || dy == 0.0 { .Pass } else { .Send(view.Msg.Scroll { to: moved(win, chat, dy) }) }
+            _ => .Pass
+        }
+    }
+    let page = height - 60.0
+    v.key(.PageUp, ui.Mods {}, .Scroll { to: moved(win, chat, 0.0 - page) })
+    v.key(.PageDown, ui.Mods {}, .Scroll { to: moved(win, chat, page) })
+}
+
+priv fn jump_button(mut v: ui.View<view.Msg>) {
+    let style = v.style(ui.Style {
+        bg: .Some(c_panel()), hover_bg: .Some(ink(0x2E2C31)), pressed_bg: .Some(ink(0x37353B)), border: .Some(c_line()), border_w: 1.0
+        radius: 15.0, shadow_blur: 14.0, shadow_dy: 4.0, shadow_alpha: 0.35
+    })
+    let text = type_style(mut v, SMALL_PT, ui.FACE_MEDIUM, c_text())
+    v.row("jump", ui.Box { w: .Hug, h: .Fixed(30.0), gap: 5.0, align: .Center, style, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        v.on_click(.Scroll { to: .Bottom })
+        v.describe(0, "Jump to latest")
+        icon(mut v, "icon", "arrow.down", 11.0, c_text())
+        v.text_box("label", "Jump to latest", .Hug, .Hug, text)
+    }
+}
+
+priv fn draw_piece(mut v: ui.View<view.Msg>, r: Row, body: Faces, column: f32, seen: Seen, chat: u64) {
+    match r.piece {
+        .Prose { rich, lines, pt, line_h, marker, depth, quotes, rtl } => {
+            let color = if quotes > 0 { c_muted() } else { c_text() }
+            let f = if pt == BASE_PT && quotes == 0 { body } else { faces(mut v, pt, color) }
+            nested(mut v, depth, quotes, r.h - r.gap, marker, rtl) { mut v => rich_lines(mut v, "lines", rich.text, lines, line_h, f, rtl, seen) }
+        }
+        .Code { lang, text, shown, lines, depth, quotes } => {
+            nested(mut v, depth, quotes, r.h - r.gap, "", false) { mut v => draw_code(mut v, lang, text, shown, lines, body, seen) }
+        }
+        .Table { rows, widths } => draw_table(mut v, rows, widths, seen)
+        .Rule => hairline(mut v, "rule")
+        .Bubble { text, lines, w, rtl } => draw_bubble(mut v, text, lines, w, rtl, body, seen)
+        .Thoughts { text, lines, live, open, hidden, rtl } => {
+            draw_thoughts(mut v, text, lines, live, open, hidden, rtl, seen, view.Spot { chat, message: r.message })
+        }
+        .Foot { facts, copy } => draw_foot(mut v, facts, copy)
+        .Working { label } => {
+            let style = type_style(mut v, UI_PT, ui.FACE_REGULAR, c_muted())
+            v.row("working", ui.Box { h: .Fill, gap: 9.0, align: .Center }) { mut v =>
+                ui.kit.spinner(mut v, "spinner", 14.0, c_rose())
+                v.text_box("label", label, .Hug, .Hug, style)
+            }
+        }
+        .Nothing { label } => line(mut v, "nothing", label, BODY_LINE, type_style(mut v, BASE_PT, ui.FACE_REGULAR, c_faint()))
+    }
+}
+
+/// Indents what `body` draws for its lists and quotes, with the item's marker in the margin.
+priv fn nested(mut v: ui.View<view.Msg>, depth: u64, quotes: u64, h: f32, marker: str, rtl: bool, body: |mut ui.View<view.Msg>| -> ()) {
+    if depth == 0 && quotes == 0 {
+        body(mut v)
+        return
+    }
+    let bar = v.style(ui.Style { bg: .Some(c_line()), radius: 1.5 })
+    let mark = v.style(ui.Style { font: ui.Font { tabular_digits: true, ..ui.Font.aligned(BASE_PT, ui.FACE_REGULAR, if rtl { .Left } else { .Right }) }, color: .Some(c_muted()) })
+    v.row("nested", ui.Box { h: .Fixed(h) }) { mut v =>
+        if !rtl { margin(mut v, depth, quotes, h, marker, bar, mark, rtl) }
+        v.col("inner", ui.Box { w: .Fill, h: .Fill }) { mut v => body(mut v) }
+        if rtl { margin(mut v, depth, quotes, h, marker, bar, mark, rtl) }
+    }
+}
+
+priv fn margin(mut v: ui.View<view.Msg>, depth: u64, quotes: u64, h: f32, marker: str, bar: ui.StyleId, mark: ui.StyleId, rtl: bool) {
+    for q in 0..quotes {
+        v.row_at("quote", q, ui.Box { w: .Fixed(QUOTE_STEP), h: .Fixed(h) }) { mut v => v.rect("bar", ui.Box { w: .Fixed(3.0), h: .Fill, style: bar }) }
+    }
+    if depth == 0 { return }
+    let gutter = depth.to_f32() * LIST_STEP
+    let gap = 9.0
+    let pad = if rtl { ui.Insets { left: gap, top: 0.0, right: 0.0, bottom: 0.0, specified: true } } else {
+        ui.Insets { left: 0.0, top: 0.0, right: gap, bottom: 0.0, specified: true }
+    }
+    v.row("gutter", ui.Box { w: .Fixed(gutter), h: .Fixed(BODY_LINE), align: .Center, justify: if rtl { .Start } else { .End }, pad }) { mut v =>
+        if !marker.is_empty() { v.text_box("marker", marker, .Hug, .Hug, mark) }
+    }
+}
+
+priv fn draw_code(mut v: ui.View<view.Msg>, lang: str, text: str, shown: str, lines: Vec<Line>, f: Faces, seen: Seen) {
+    let style = v.style(ui.Style { bg: .Some(c_well()), border: .Some(c_line()), border_w: 1.0, radius: 9.0 })
+    let small = type_style(mut v, SMALL_PT, ui.FACE_REGULAR, c_faint())
+    v.col("code", ui.Box { w: .Fill, h: .Fill, style }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(CODE_HEAD), align: .Center, gap: 8.0, pad: ui.Insets { left: CODE_PAD, top: 2.0, right: 6.0, bottom: 0.0, specified: true } }) { mut v =>
+            line(mut v, "lang", if lang.is_empty() { "code" } else { lang }, 17.0, small)
+            button(mut v, "copy", "doc.on.doc", "Copy", .Quiet, 24.0, true, .CopyText { text: text.clone() })
+        }
+        v.row("body", ui.Box { pad: ui.Insets.xy(CODE_PAD, 0.0) }) { mut v =>
+            rich_lines(mut v, "lines", shown, lines, CODE_LINE, f, false, Seen { y: seen.y + CODE_HEAD, height: seen.height })
+        }
+    }
+}
+
+priv fn draw_table(mut v: ui.View<view.Msg>, rows: Vec<TableRow>, widths: Vec<f32>, seen: Seen) {
+    let f = faces(mut v, CELL_PT, c_text())
+    v.col("table", ui.Box { w: .Hug, h: .Hug }) { mut v =>
+        let y = seen.y
+        for i in 0..rows.len() {
+            let row_h = rows[i].h
+            let here = Seen { y: y + 7.0, height: seen.height }
+            v.row_ix(i, ui.Box { w: .Hug, h: .Fixed(row_h - 1.0) }) { mut v =>
+                for c in 0..widths.len() {
+                    let cell = rows[i].cells[c]
+                    v.col_ix(c, ui.Box { w: .Fixed(widths[c]), h: .Fill, pad: ui.Insets.xy(CELL_PAD, 7.0) }) { mut v =>
+                        rich_lines(mut v, "lines", cell.rich.text, cell.lines, CELL_LINE, f, is_rtl(cell.rich.text), here)
+                    }
+                }
+            }
+            hairline(mut v, "under$i")
+            y += row_h
+        }
+    }
+}
+
+priv fn draw_bubble(mut v: ui.View<view.Msg>, text: str, lines: Vec<Line>, w: f32, rtl: bool, f: Faces, seen: Seen) {
+    let style = v.style(ui.Style { bg: .Some(c_panel()), radius: 16.0 })
+    v.row("turn", ui.Box { h: .Fill, justify: .End }) { mut v =>
+        v.col("bubble", ui.Box { w: .Fixed(w), h: .Fill, style, pad: ui.Insets.xy(BUBBLE_X, BUBBLE_Y) }) { mut v =>
+            rich_lines(mut v, "lines", text, lines, BODY_LINE, f, rtl, Seen { y: seen.y + BUBBLE_Y, height: seen.height })
+        }
+    }
+}
+
+priv fn draw_thoughts(mut v: ui.View<view.Msg>, text: str, lines: Vec<Line>, live: bool, open: bool, hidden: u64, rtl: bool, seen: Seen, spot: view.Spot) {
+    let f = faces(mut v, THOUGHT_PT, c_faint())
+    let bar = v.style(ui.Style { bg: .Some(c_line()), radius: 1.0 })
+    let head = type_style(mut v, SMALL_PT, ui.FACE_MEDIUM, c_muted())
+    v.row("thoughts", ui.Box { h: .Fill, gap: 16.0 }) { mut v =>
+        v.rect("bar", ui.Box { w: .Fixed(2.0), h: .Fill, style: bar })
+        v.col("inner", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.row("head", ui.Box { h: .Fixed(THOUGHT_HEAD), gap: 6.0, align: .Center }) { mut v =>
+                if live { ui.kit.spinner(mut v, "spinner", 12.0, c_rose()) }
+                v.text_box("label", if live { "Thinking" } else { "Thought" }, .Hug, .Hug, head)
+                if !live && (open || hidden > 0) {
+                    button(mut v, "toggle", if open { "chevron.up" } else { "chevron.down" }, if open { "Show less" } else { "Show all" }, .Quiet, 22.0, true, .ToggleReasoning { spot })
+                }
+            }
+            rich_lines(mut v, "lines", text, lines, THOUGHT_LINE, f, rtl, Seen { y: seen.y + THOUGHT_HEAD, height: seen.height })
+        }
+    }
+}
+
+priv fn draw_foot(mut v: ui.View<view.Msg>, facts: str, copy: str) {
+    let small = v.style(ui.Style { font: ui.Font { tabular_digits: true, ..ui.Font.sized(SMALL_PT, ui.FACE_REGULAR) }, color: .Some(c_faint()) })
+    v.row("foot", ui.Box { h: .Fill, gap: 8.0, align: .Center }) { mut v =>
+        if !facts.is_empty() { v.text_box("facts", facts, .Hug, .Hug, small) }
+        button(mut v, "copy", "doc.on.doc", "Copy", .Quiet, 24.0, true, .CopyText { text: copy.clone() })
+    }
+}

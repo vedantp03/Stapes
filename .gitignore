@@ -1,0 +1,5 @@
+models/
+build/
+.blood/
+.DS_Store
+*.app

@@ -1,0 +1,218 @@
+/// Reads the start of one GGUF file and decides whether the engine can load it.
+namespace library
+
+/// First read. Doubles until the whole header is in memory. The tokenizer's word list makes most
+/// headers 5 to 8 MB long, while the weights after it can be many gigabytes.
+priv const FIRST_READ_BYTES: u64 = 8_388_608
+/// The most ever read from one file. Real headers are below 20 MB.
+priv const MAX_HEADER_BYTES: u64 = 67_108_864
+
+priv const EMBEDDING_REASON: str = "Embedding models can't chat"
+priv const UNREADABLE_REASON: str = "This file can't be opened"
+priv const INCOMPLETE_REASON: str = "This file is incomplete"
+
+priv struct Header {
+    /// The start of the file, long enough to hold all of `info` unless `info` says otherwise.
+    priv bytes: std.bytes.Bytes
+    priv info: gguf.Info
+    priv file_size: u64
+    /// Where each setting is. Looking one up in `bytes` walks past the whole word list every time.
+    priv settings: Map<str, gguf.KvEntry>
+}
+
+priv fn read_header(path: str) -> Header needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let file_size = std.sys.Fs.size(fd)?
+    let bytes = std.bytes.Bytes.new()
+    let want = FIRST_READ_BYTES
+    loop {
+        let got = std.sys.Fs.read_at(fd, bytes.len(), want, mut bytes)?
+        let info = gguf.inspect(bytes, file_size)
+        let more = info.status is .NeedMoreBytes && got == want && bytes.len() < MAX_HEADER_BYTES
+        if !more {
+            let settings = find_settings(bytes, info)
+            return Header { bytes, info, file_size, settings }
+        }
+        want = bytes.len()
+    }
+}
+
+/// The first setting of each name, as the engine reads them.
+priv fn find_settings(bytes: std.bytes.Bytes, info: gguf.Info) -> Map<str, gguf.KvEntry> {
+    let found: Map<str, gguf.KvEntry> = Map.new()
+    let all = gguf.KvIter.new(info)
+    while all.next(bytes) is .Some(entry) {
+        let key = entry.key.to_str(bytes) ?? ""
+        if !found.contains(key) { let _ = found.insert(key, entry) }
+    }
+    found
+}
+
+/// Describes the model file at `path`, or `None` for a vision add-on, which isn't a model.
+priv fn describe(path: str) -> Option<domain.ModelInfo> needs { std.sys.Fs } {
+    let file_name = std.path.file_name_view_in(.Posix, path) ?? path
+    let stem = file_stem(file_name) ?? file_name.to_owned()
+    let model = domain.ModelInfo {
+        path: path.clone(),
+        name: name_from_stem(stem),
+        arch: "",
+        quant: if find_quant(stem) is .Some(q) { q.label.clone() } else { "" },
+        size_bytes: 0,
+        context_len: 0,
+        support: .Unsupported(UNREADABLE_REASON),
+    }
+    let .Some(st) = stat(path) else { return .Some(model) }
+    model.size_bytes = st.len
+    // Opening a pipe would wait forever.
+    if !(st.kind is .File) { return .Some(model) }
+    let header = read_header(path) catch { std.sys.IoError { .. } => return .Some(model) }
+
+    let arch = text_of(header, header.info.arch)
+    if arch == "clip" { return .None }
+    model.size_bytes = header.file_size
+    model.arch = tidy(arch)
+    let title = title_from(text_of(header, header.info.name))
+    if !title.is_empty() { model.name = title }
+    model.context_len = number(header, "$arch.context_length")
+    model.quant = quant_label(header, model.quant)
+    model.support = match problem(header, arch, stem, model.quant) {
+        .Some(reason) => .Unsupported(reason.clone()),
+        .None => .Ready,
+    }
+    .Some(model)
+}
+
+priv fn text_of(h: Header, span: Option<gguf.Span>) -> str {
+    let .Some(s) = span else { return "" }
+    s.to_str(h.bytes) ?? ""
+}
+
+/// `general.name` made presentable. Some converters write a folder path or a "user/repo" there.
+priv fn title_from(name: str) -> str {
+    readable(std.path.file_name_view_in(.Posix, name) ?? "")
+}
+
+/// A text from the file's settings, or "" when it is missing.
+priv fn text(h: Header, key: str) -> str {
+    let entry = h.settings.get(key) catch { std.NotFound { .. } => return "" }
+    entry.to_str(h.bytes) ?? ""
+}
+
+/// A whole number from the file's settings, or 0 when it is missing. Writers differ in the width.
+priv fn number(h: Header, key: str) -> u64 {
+    let entry = h.settings.get(key) catch { std.NotFound { .. } => return 0 }
+    if entry.as_u32(h.bytes) is .Some(n) { return n.to_u64() }
+    if entry.as_u16(h.bytes) is .Some(n) { return n.to_u64() }
+    entry.as_u64(h.bytes) ?? 0
+}
+
+/// The first reason the engine would refuse this file, or `None` when it can load it. Reasons that
+/// downloading the file again wouldn't fix come first.
+priv fn problem(h: Header, arch: str, stem: str, quant: str) -> Option<str> {
+    if h.file_size == 0 { return .Some("This file is empty") }
+    if h.info.status is .BadMagic || h.bytes.len() < 4 { return .Some("This isn't a GGUF model file") }
+    if h.info.status is .BadVersion { return .Some("This kind of GGUF file isn't supported yet") }
+
+    let kind = text(h, "general.type")
+    if !kind.is_empty() && kind != "model" { return .Some("This is an add-on, not a whole model") }
+    if !arch.is_empty() && arch != "llama" && arch != "qwen3" { return .Some(family_reason(arch)) }
+    if split_part(stem) is .Some(s) && s.count > 1 || number(h, "split.count") > 1 {
+        return .Some("Models split into several files aren't supported yet")
+    }
+
+    match h.info.status {
+        .Ok => {},
+        .TruncatedFile => return .Some(INCOMPLETE_REASON),
+        .NeedMoreBytes if h.bytes.len() == h.file_size => return .Some(INCOMPLETE_REASON),
+        _ => return .Some("This file is damaged, or in a format that isn't supported"),
+    }
+    if arch.is_empty() { return .Some("This file doesn't say what kind of model it is") }
+    if number(h, "$arch.expert_count") > 0 { return .Some("Mixture-of-experts models aren't supported yet") }
+    if number(h, "$arch.pooling_type") > 0 { return .Some(EMBEDDING_REASON) }
+    if h.info.tensor_count == 0 { return .Some("This file has no model weights") }
+    if !attention_works(h, arch) { return .Some("This size of model isn't supported yet. Try a smaller one.") }
+    if !positions_work(h, arch) { return .Some("This long-context version isn't supported yet. Try the standard one.") }
+    if !vocabulary_works(h) { return .Some("This model's vocabulary isn't supported yet") }
+    weight_problem(h, quant)
+}
+
+/// The engine has attention code for these shapes only: heads that share one key/value head, and the
+/// size of a head. Qwen3 14B and 32B and Llama 70B fall outside.
+priv fn attention_works(h: Header, arch: str) -> bool {
+    let heads = number(h, "$arch.attention.head_count")
+    let shared = number(h, "$arch.attention.head_count_kv")
+    if heads == 0 || shared == 0 || heads % shared != 0 { return false }
+    let stated = number(h, "$arch.attention.key_length")
+    let size = if stated > 0 { stated } else { number(h, "$arch.embedding_length") / heads }
+    match heads / shared {
+        2 => size == 128,
+        3 | 4 => size == 64 || size == 128,
+        _ => false,
+    }
+}
+
+/// A stretched context needs a table that only Llama 3.1 and later files carry.
+priv fn positions_work(h: Header, arch: str) -> bool {
+    let scaling = text(h, "$arch.rope.scaling.type")
+    scaling.is_empty() || scaling == "none" || gguf.find_tensor(h.bytes, h.info, "rope_freqs.weight") is .Some(_)
+}
+
+/// The engine knows the word lists of Llama 3 and Qwen only. Older Llama 2 and Mistral files share
+/// the "llama" architecture but not the word list.
+priv fn vocabulary_works(h: Header) -> bool {
+    let pre = text(h, "tokenizer.ggml.pre")
+    pre == "llama-bpe" || pre == "qwen2"
+}
+
+priv fn weight_problem(h: Header, quant: str) -> Option<str> {
+    // Small models can hold other formats inside a Q4_K file, so don't suggest the same again.
+    let other = if quant.starts_with("Q4_K") { "Q8_0" } else { "Q4_K_M" }
+    let tensors = gguf.TensorIter.new(h.info)
+    while tensors.next(h.bytes) is .Some(t) {
+        let is_vector = t.dims[1] == 1 && t.dims[2] == 1 && t.dims[3] == 1
+        let works = if is_vector { t.elem_type == F32 } else { engine_reads(t.elem_type) }
+        if !works {
+            return .Some("${weight_label(t.elem_type)} weights aren't supported yet. Try a $other version.")
+        }
+        if t.elem_type == Q4_1 && text_of(h, .Some(t.name)) == "token_embd.weight" {
+            return .Some("This Q4_1 version isn't supported yet. Try a $other version.")
+        }
+    }
+    .None
+}
+
+priv const F32: u32 = 0
+priv const Q4_1: u32 = 3
+
+/// Weight types the engine has code for: F16, Q4_0, Q4_1, Q8_0, Q4_K, Q6_K and BF16.
+priv fn engine_reads(elem_type: u32) -> bool {
+    match elem_type {
+        1 | 2 | 3 | 8 | 12 | 14 | 30 => true,
+        _ => false,
+    }
+}
+
+/// Weight format label. The file states one, but some converters leave a wrong one behind. When
+/// the file name disagrees, the weights themselves settle it.
+priv fn quant_label(h: Header, from_name: str) -> str {
+    let stated = file_type_label(h.info.file_type ?? std.u32.MAX)
+    let actual = main_weight_label(h)
+    if stated.is_empty() { return if from_name.is_empty() { actual } else { from_name.clone() } }
+    let name_fits = !actual.is_empty() && from_name.starts_with(actual)
+    if name_fits && !stated.starts_with(actual) { from_name.clone() } else { stated }
+}
+
+/// The format that holds most of the file's bytes, or "" when the tensor table can't be read.
+priv fn main_weight_label(h: Header) -> str {
+    let totals: Vec<u64> = Vec.filled(gguf.MAX_GGML_TYPE.to_u64() + 1, 0)
+    let best: Option<u32> = .None
+    let tensors = gguf.TensorIter.new(h.info)
+    while tensors.next(h.bytes) is .Some(t) {
+        let i = t.elem_type.to_u64()
+        totals[i] += t.byte_len
+        let leads = match best { .Some(b) => totals[i] > totals[b.to_u64()], .None => true }
+        if leads { best = .Some(t.elem_type) }
+    }
+    if best is .Some(b) { weight_label(b) } else { "" }
+}

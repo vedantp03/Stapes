@@ -1,0 +1,359 @@
+/// Decodes the engine's reply as it arrives: HTTP/1.1 framing, then server-sent events, then JSON.
+namespace wire
+
+@derive(Eq, Show)
+pub enum Event {
+    Status { code: u16 }
+    Text { text: str }
+    Reasoning { text: str }
+    Usage { completion_tokens: u64 }
+    /// The whole reply arrived. `reason` is the engine's own word, such as "stop" or "length", and
+    /// is empty when it gave none.
+    Done { reason: str }
+    /// The reply is over because something went wrong. `message` can be shown to the user.
+    Failed { message: str }
+}
+
+/// The most bytes in a row the decoder reads as headers or chunk sizes.
+priv const HEAD_MAX: u64 = 65_536
+/// The most bytes one server-sent event may hold. A real one is a few hundred.
+priv const EVENT_MAX: u64 = 1_048_576
+/// How much of a plain answer, such as an HTTP error, is kept to look for a message in.
+priv const PLAIN_MAX: u64 = 65_536
+
+/// The most bytes of an engine's own error message to pass on.
+priv const MESSAGE_MAX: u64 = 300
+
+priv const NO_ANSWER: str = "The engine closed the connection without answering."
+priv const CUT_SHORT: str = "The engine stopped before the reply was finished."
+priv const UNREADABLE: str = "The engine sent a reply that could not be read."
+priv const TOO_LONG: str = "The engine sent a line that is too long to be a real reply."
+
+/// Which part of the HTTP message the next byte belongs to.
+@derive(Copy)
+priv enum Phase {
+    StatusLine
+    Headers
+    ChunkSize
+    Chunk { left: u64 }
+    /// The line break after a chunk's data.
+    ChunkEnd
+    Trailers
+    /// A body with a `Content-Length`.
+    Sized { left: u64 }
+    /// A body that ends when the socket closes.
+    ToClose
+    /// `Done` or `Failed` has been sent. Later bytes are ignored.
+    Over
+}
+
+pub struct Decoder {
+    priv phase: Phase = .StatusLine
+    /// The unfinished HTTP line, and how many more bytes HTTP lines may use before the next data.
+    priv head: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv head_left: u64 = HEAD_MAX
+    priv code: u16 = 0
+    priv chunked: bool = false
+    priv length: Option<u64> = .None
+    /// The body is one plain answer, not a stream of events.
+    priv plain: bool = false
+    /// The body is known to be a stream of events, so it must say when it is finished.
+    priv streaming: bool = false
+    /// The unfinished event line, or a plain body so far.
+    priv body: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The data of the event being read. `.None` until its first `data:` line.
+    priv data: Option<str> = .None
+    priv reason: Option<str> = .None
+    /// Inside `<think>`.
+    priv thinking: bool = false
+    /// The answer has begun, so a later `<think>` is only text, such as a model explaining the tag.
+    priv answering: bool = false
+    /// The end of the text so far, when it may be the start of a tag.
+    priv held: str = ""
+}
+
+pub fn Decoder.new() -> wire.Decoder { wire.Decoder {} }
+
+/// Decodes the next bytes from the socket, in pieces of any size, and adds what they mean to `out`.
+pub fn Decoder.feed(mut d: wire.Decoder, bytes: [u8], mut out: Vec<wire.Event>) {
+    let at: u64 = 0
+    while at < bytes.len() {
+        match d.phase {
+            .Over => return
+            .Chunk(left) => {
+                let end = at + std.num.min(left, bytes.len() - at)
+                d.phase = if end - at == left { .ChunkEnd } else { .Chunk(left - (end - at)) }
+                d.head_left = HEAD_MAX
+                d.read_body(bytes[at..end], mut out)
+                at = end
+            }
+            .Sized(left) => {
+                let end = at + std.num.min(left, bytes.len() - at)
+                d.phase = .Sized(left - (end - at))
+                d.read_body(bytes[at..end], mut out)
+                if end - at == left { d.end_body(mut out) }
+                at = end
+            }
+            .ToClose => {
+                d.read_body(bytes[at..], mut out)
+                at = bytes.len()
+            }
+            _ => {
+                let end = std.bytes.find_byte(bytes, at, bytes.len(), '\n')
+                if end - at >= d.head_left { return d.fail(TOO_LONG, mut out) }
+                d.head_left -= end - at + (if end < bytes.len() { 1 } else { 0 })
+                d.head.push_bytes(bytes[at..end])
+                if end == bytes.len() { return }
+                let line = std.mem.take(mut d.head)
+                d.read_head_line(std.bytes.trim_ascii(line), mut out)
+                at = end + 1
+            }
+        }
+    }
+}
+
+/// Tells the decoder that the socket has closed.
+pub fn Decoder.finish(mut d: wire.Decoder, mut out: Vec<wire.Event>) {
+    match d.phase {
+        .Over => {}
+        .StatusLine => d.fail(if d.head.is_empty() { NO_ANSWER } else { CUT_SHORT }, mut out)
+        .ToClose => d.end_body(mut out)
+        // An HTTP error that was cut short is still best described by the part that arrived. And once
+        // the model has said it is finished, only the closing lines can be missing.
+        _ => if d.code != 200 || d.reason is .Some(_) { d.end_body(mut out) } else { d.fail(CUT_SHORT, mut out) }
+    }
+}
+
+/// One line of HTTP framing, without its line break.
+priv fn Decoder.read_head_line(mut d: wire.Decoder, line: [u8], mut out: Vec<wire.Event>) {
+    match d.phase {
+        .StatusLine => {
+            let .Some(code) = status_code(line) else { return d.fail(UNREADABLE, mut out) }
+            d.code = code
+            d.plain = code != 200
+            d.phase = .Headers
+            out.push(.Status(code))
+        }
+        .Headers => if line.len() == 0 { d.end_headers(mut out) } else { d.read_header(line, mut out) }
+        .ChunkSize => {
+            let at: u64 = 0
+            let size = std.bytes.parse_u64(line, 16, mut at) catch {
+                std.Malformed { .. } | std.Overflow { .. } => return d.fail(UNREADABLE, mut out)
+            }
+            // Only an extension may follow the size, and none of them matter here.
+            if at < line.len() && line[at] != ';' && line[at] != ' ' { return d.fail(UNREADABLE, mut out) }
+            d.phase = if size == 0 { .Trailers } else { .Chunk(size) }
+        }
+        .ChunkEnd => if line.len() == 0 { d.phase = .ChunkSize } else { d.fail(UNREADABLE, mut out) }
+        .Trailers => if line.len() == 0 { d.end_body(mut out) }
+        _ => {}
+    }
+}
+
+priv fn Decoder.read_header(mut d: wire.Decoder, line: [u8], mut out: Vec<wire.Event>) {
+    let colon = std.bytes.find_byte(line, 0, line.len(), ':')
+    if colon == line.len() { return d.fail(UNREADABLE, mut out) }
+    let name = std.text.from_utf8_lossy(line[..colon])
+    let value = std.text.from_utf8_lossy(std.bytes.trim_ascii(line[colon + 1..]))
+    if name.eq_ignore_ascii_case("Transfer-Encoding") {
+        d.chunked = value.eq_ignore_ascii_case("chunked")
+        if !d.chunked { d.fail(UNREADABLE, mut out) }
+    } else if name.eq_ignore_ascii_case("Content-Length") {
+        d.length = .Some(std.num.parse_u64(value) catch {
+            std.Malformed { .. } | std.Overflow { .. } => return d.fail(UNREADABLE, mut out)
+        })
+    } else if name.eq_ignore_ascii_case("Content-Type") {
+        let kind = value.lower()
+        if kind.starts_with("application/json") { d.plain = true }
+        if kind.starts_with("text/event-stream") { d.streaming = true }
+    }
+}
+
+priv fn Decoder.end_headers(mut d: wire.Decoder, mut out: Vec<wire.Event>) {
+    d.phase = if d.chunked { .ChunkSize } else if d.length is .Some(n) { .Sized(n) } else { .ToClose }
+    if d.phase is .Sized(0) { d.end_body(mut out) }
+}
+
+priv fn Decoder.read_body(mut d: wire.Decoder, part: [u8], mut out: Vec<wire.Event>) {
+    if d.plain {
+        d.body.push_bytes(part[..std.num.min(part.len(), PLAIN_MAX - d.body.len())])
+        return
+    }
+    let at: u64 = 0
+    while at < part.len() && !(d.phase is .Over) {
+        let end = std.bytes.find_byte(part, at, part.len(), '\n')
+        if end - at > EVENT_MAX - d.body.len() { return d.fail(TOO_LONG, mut out) }
+        d.body.push_bytes(part[at..end])
+        if end == part.len() { return }
+        d.read_event_line(mut out)
+        at = end + 1
+    }
+}
+
+/// The body is complete, or as complete as it will get.
+priv fn Decoder.end_body(mut d: wire.Decoder, mut out: Vec<wire.Event>) {
+    if d.plain {
+        let body = std.text.from_utf8_lossy(d.body)
+        if (error_message(body) ?? .None) is .Some(message) { return d.fail(message, mut out) }
+        if d.code != 200 { return d.fail("The engine answered with HTTP error ${d.code}.", mut out) }
+        return d.done(mut out)
+    }
+    // The last event may lack its line break or the blank line after it.
+    if !d.body.is_empty() { d.read_event_line(mut out) }
+    d.read_event(mut out)
+    if d.phase is .Over { return }
+    if d.streaming && d.reason is .None { d.fail(CUT_SHORT, mut out) } else { d.done(mut out) }
+}
+
+/// Takes the line in `d.body`. A blank line ends the event that the `data:` lines before it built.
+priv fn Decoder.read_event_line(mut d: wire.Decoder, mut out: Vec<wire.Event>) {
+    let bytes = std.mem.take(mut d.body)
+    if std.bytes.ends_with(bytes, b"\r") { bytes.truncate(bytes.len() - 1) }
+    let line = std.text.from_utf8_lossy(bytes)
+    if line.is_empty() { return d.read_event(mut out) }
+    if line.starts_with("data:") {
+        let value = line[(if line.starts_with("data: ") { 6 } else { 5 })..]
+        let data = ""
+        if std.mem.take(mut d.data) is .Some(before) {
+            data = before
+            data.push("\n")
+        }
+        data.push(value)
+        if data.len() > EVENT_MAX { return d.fail(TOO_LONG, mut out) }
+        d.data = .Some(data)
+        d.streaming = true
+    } else if line.starts_with("{") && (error_message(line) ?? .None) is .Some(message) {
+        // An error that struck after the headers were sent may come as bare JSON.
+        d.fail(message, mut out)
+    }
+}
+
+priv fn Decoder.read_event(mut d: wire.Decoder, mut out: Vec<wire.Event>) {
+    let .Some(data) = std.mem.take(mut d.data) else { return }
+    if data.trim() == "[DONE]" { return d.done(mut out) }
+    d.read_delta(data, mut out) catch {
+        std.json.Bad { found, .. } => {
+            // Once the model has said it is finished, a damaged closing line loses nothing.
+            if d.reason is .Some(_) { return d.done(mut out) }
+            d.fail(if found is .End { CUT_SHORT } else { UNREADABLE }, mut out)
+        }
+    }
+}
+
+priv fn Decoder.read_delta(mut d: wire.Decoder, json: str, mut out: Vec<wire.Event>) fails { std.json.Bad } {
+    if error_message(json)? is .Some(message) { return d.fail(message, mut out) }
+    let event = std.json.Cursor.new(json)
+    if event.opt_field("choices")? is .Some(list) {
+        // The event that carries `usage` can have an empty list here.
+        let choices = list
+        if choices.next_elem()? is .Some(choice) {
+            if choice.opt_field("delta")? is .Some(delta) {
+                if delta.opt_str("reasoning_content")? is .Some(text) && !text.is_empty() {
+                    d.release(mut out)
+                    out.push(.Reasoning(text))
+                }
+                if delta.opt_str("content")? is .Some(text) { d.read_text(text, mut out) }
+            }
+            if choice.opt_str("finish_reason")? is .Some(reason) { d.reason = .Some(reason) }
+        }
+    }
+    if event.opt_field("usage")? is .Some(usage) {
+        // Only a figure to show, so an odd one is left out instead of failing the reply.
+        if (usage.opt_u64("completion_tokens") ?? .None) is .Some(n) { out.push(.Usage(n)) }
+    }
+}
+
+/// Splits a model's text at its `<think>` tags, which may arrive in pieces.
+priv fn Decoder.read_text(mut d: wire.Decoder, more: str, mut out: Vec<wire.Event>) {
+    let text = "${d.held}$more"
+    d.held = ""
+    let from: u64 = 0
+    while !d.answering {
+        let tag = if d.thinking { "</think>" } else { "<think>" }
+        let end = text.find_from(tag, from) catch { NotFound { .. } => break }
+        d.say(text[from..end].clone(), mut out)
+        from = end + tag.len()
+        if d.answering {
+            // Text came before the tag, so the tag is text too.
+            d.say(tag.clone(), mut out)
+        } else {
+            d.answering = d.thinking
+            d.thinking = !d.thinking
+        }
+    }
+    let tag = if d.thinking { "</think>" } else { "<think>" }
+    let keep = text.len() - (if d.answering { 0 } else { tag_start_len(text[from..], tag) })
+    d.say(text[from..keep].clone(), mut out)
+    d.held = text[keep..].clone()
+}
+
+priv fn Decoder.say(mut d: wire.Decoder, move text: str, mut out: Vec<wire.Event>) {
+    if text.is_empty() { return }
+    if !d.thinking && !text.trim().is_empty() { d.answering = true }
+    out.push(if d.thinking { .Reasoning(text) } else { .Text(text) })
+}
+
+/// What looked like the start of a tag was only text.
+priv fn Decoder.release(mut d: wire.Decoder, mut out: Vec<wire.Event>) {
+    d.say(std.mem.take(mut d.held), mut out)
+}
+
+priv fn Decoder.done(mut d: wire.Decoder, mut out: Vec<wire.Event>) {
+    let reason = std.mem.take(mut d.reason) ?? ""
+    d.end(.Done(reason), mut out)
+}
+
+priv fn Decoder.fail(mut d: wire.Decoder, message: str, mut out: Vec<wire.Event>) {
+    d.end(.Failed(message.clone()), mut out)
+}
+
+/// The only way a stream ends, so that nothing can follow its last event.
+priv fn Decoder.end(mut d: wire.Decoder, move last: wire.Event, mut out: Vec<wire.Event>) {
+    d.release(mut out)
+    out.push(last)
+    d = wire.Decoder { phase: .Over }
+}
+
+/// The code in a line such as "HTTP/1.1 200 OK".
+priv fn status_code(line: [u8]) -> Option<u16> {
+    let start = "HTTP/1.1 ".len()
+    if !std.bytes.starts_with(line, b"HTTP/1.") || line.len() < start + 3 { return .None }
+    let at = start
+    let code = std.bytes.parse_u64(line, 10, mut at) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if at != start + 3 || (at < line.len() && line[at] != ' ') { return .None }
+    .Some(code.to_u16())
+}
+
+/// The engine's own words, from `{"error":{"message":"..."}}` or `{"error":"..."}`.
+priv fn error_message(json: str) -> Option<str> fails { std.json.Bad } {
+    let .Some(error) = std.json.Cursor.new(json).opt_field("error")? else { return .None }
+    let message = match error.kind()? {
+        .Str => error.as_str()?
+        .Object => error.str_or("message", "")?
+        _ => ""
+    }
+    .Some(if message.is_empty() { "The engine reported an error but did not say what it was." } else { printable(message) })
+}
+
+/// `text` on one line, without control characters, and cut if it is too long for a notice.
+priv fn printable(text: str) -> str {
+    let end = std.text.floor_char_boundary(text, std.num.min(text.len(), MESSAGE_MAX))
+    let out = ""
+    let gap = false
+    for c in std.text.chars(text[..end]) {
+        if c == 0x1b || c == 0 { continue }
+        if c <= 0x20 || (c >= 0x7f && c < 0xa0) { gap = true; continue }
+        if gap && !out.is_empty() { out.push(" ") }
+        gap = false
+        std.text.push_char(mut out, c)
+    }
+    if end < text.len() { out.push("...") }
+    out
+}
+
+/// How many bytes at the end of `text` could be the start of `tag`.
+priv fn tag_start_len(text: str, tag: str) -> u64 {
+    let n = std.num.min(text.len(), tag.len() - 1)
+    while n > 0 && !text.ends_with(tag[..n]) { n -= 1 }
+    n
+}
