@@ -249,6 +249,7 @@ test "text that isn't a readable call to one of the tools is an answer, and stay
     for text in [
         "<tool_call>{\"name\": \"write_file\", oops}</tool_call>"
         "{\"name\": \"get_weather\", \"description\": \"The weather in a city.\", \"parameters\": {\"type\": \"object\"}}"
+        "{\"name\": \"read_file\", \"parameters\": {\"path\": {\"type\": \"string\"}}}"
         "```\n<tool_call>{\"name\": \"read_file\", \"arguments\": {\"path\": \"a.txt\"}}</tool_call>\n```"
     ] {
         let m = at_work()

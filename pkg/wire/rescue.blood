@@ -92,18 +92,22 @@ priv fn list_mark(text: str) -> u64 {
 priv fn read_call(text: str, tools: [str], n: u64) -> Option<domain.ToolCall> {
     let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .None }
     let .Some(name) = (v.get_view("name") ?? return .None).as_str() else { return .None }
-    // With a description or a schema it says what the tool is, and doesn't call it.
+    // With a description it says what the tool is, and doesn't call it.
     if !tools.any({ t => t == name }) || v.get_view("description") is .Some(_) { return .None }
     // Llama models say "parameters".
     let key = if v.get_view("arguments") is .Some(_) { "arguments" } else { "parameters" }
     let .Some(args) = v.get_view(key) else { return .None }
-    if !args.is_object() || is_schema(args) { return .None }
+    if !are_arguments(args) { return .None }
     .Some(domain.ToolCall { id: "rescued_$n", name, arguments: args.encode() })
 }
 
-/// Whether this describes arguments. No tool takes one that is called "properties" or "type".
-priv fn is_schema(args: std.json.Value) -> bool {
-    if args.get_view("properties") is .Some(_) { return true }
-    let .Some(kind) = args.get_view("type") else { return false }
-    kind.as_str() is .Some(name) && name == "object"
+/// Whether `args` gives arguments and doesn't describe them. Every argument of every tool is text, and one that
+/// only says "string" or "object" names a type.
+priv fn are_arguments(args: std.json.Value) -> bool {
+    let .Object { values, .. } = args else { return false }
+    for i in 0..values.len() {
+        let .Some(text) = values.get(i).as_str_view() else { return false }
+        if text == "string" || text == "object" { return false }
+    }
+    true
 }
