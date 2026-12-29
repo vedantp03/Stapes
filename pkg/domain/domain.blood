@@ -1,5 +1,5 @@
-/// Shared data types for Stapes. This file is the contract between packages: `wire`, `library`,
-/// `store`, `engine` and `view` depend on it and never on each other.
+/// Shared data types for Stapes. This file is the contract between packages. `docs/ARCHITECTURE.md` says
+/// which of them may depend on which.
 namespace domain
 
 @derive(Copy, Eq, Show, std.Json)
@@ -31,7 +31,7 @@ pub enum CallState {
 /// Something the model asked to do in the project folder.
 @derive(Eq, Show, std.Json)
 pub struct ToolCall {
-    /// The engine's name for this call.
+    /// The engine's name for this call, or one that Stapes made up when there was none.
     pub id: str
     /// Such as "read_file". Comes from the model, so it can be anything.
     pub name: str

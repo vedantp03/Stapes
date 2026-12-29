@@ -14,6 +14,7 @@ It is written in Blood 0.0.25 and talks to a separate engine program, `llama-blo
 | `workspace` | The model's file tools: reads, and proposes and makes changes, inside one folder. | files in that folder |
 | `engine` | Starts, watches and stops the engine. Owns the sockets. | processes, network |
 | `view` | Draws the window from `view.State`. | nothing |
+| `gallery` | Draws sample windows to PNG files, to check `view` by eye. A tool of its own, not part of the app. | files |
 | `app` | The reducer and window loop. The only package that joins the others. | everything |
 
 `wire`, `library`, `store`, `workspace`, `engine` and `view` depend on `domain` and never on each other.
@@ -54,7 +55,7 @@ After that the tags are ordinary text.
 Every stream ends in exactly one `Done` or `Failed`.
 `finish` is called when the socket closes.
 `calls_in_text` only takes a readable call to one of `tools`, either as the whole reply or in tags on lines of its own, outside code blocks.
-Every argument of the call has to be text and not just the name of a JSON type, so a description of a tool is not taken for a call to it.
+Every argument of the call has to be text other than just `string` or `object`, so a description of a tool is not taken for a call to it.
 All other text stays exactly as the model wrote it.
 Arguments of earlier calls that aren't JSON go back to the engine as `{}`, because it refuses the whole request otherwise.
 

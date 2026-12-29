@@ -50,7 +50,8 @@ pub struct State {
     pub notice: str = ""
     /// Conversation id waiting for a second click on Delete.
     pub confirm_delete: Option<u64> = .None
-    /// `app` stores what `Msg.Scroll` carries here, and goes back to `Bottom` on Send.
+    /// `app` stores what `Msg.Scroll` carries here, and goes back to `Bottom` on Send and when a change
+    /// starts to wait for the user's answer.
     pub scroll: view.Scroll = .Bottom
     /// The finished reply whose reasoning is shown in full.
     pub open_reasoning: Option<view.Spot> = .None
