@@ -14,6 +14,8 @@ pub enum Outcome {
     Failed { reason: str }
 }
 
+pub const TOOL_NAMES: [str; 4] = ["list_files", "read_file", "write_file", "edit_file"]
+
 /// What the tools take, together. Unknown fields are ignored.
 @derive(std.Json)
 priv struct Arguments {

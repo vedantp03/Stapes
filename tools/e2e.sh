@@ -42,12 +42,12 @@ thief() {
 
 # The model works in ~/project. SCENARIO CALLS CHECK: the check is run in the home folder afterwards.
 folder() {
-  h=$(home "$1"); mkdir -p "$h/project"
-  printf 'one\ntwo\n' > "$h/project/notes.txt"; echo private-words > "$h/secret.txt"; ln -s ../secret.txt "$h/project/link.txt"
+  h=$(home "$1"); mkdir -p "$h/project"; ln -s project "$h/shortcut"
+  printf 'one\ntwo\n' > "$h/project/notes.txt"; cp -R "$h/project" "$h/copy"; echo private-words > "$h/secret.txt"; ln -s ../secret.txt "$h/project/link.txt"
   env HOME="$h" MOCK_TOKENS=12 MOCK_TOKEN_MS=5 MOCK_CALLS="$2" "$bin" "$1" > "$work/$1.log" 2>&1
   code=$?
   (cd "$h" && eval "$3") || { code=1; echo "the files are not as they should be:" >> "$work/$1.log"; (cd "$h" && grep -r '' project secret.txt) >> "$work/$1.log"; }
-  [ "$(cat "$h/secret.txt")" = private-words ] || { code=1; echo "A FILE OUTSIDE THE FOLDER CHANGED" >> "$work/$1.log"; }
+  [ "$(cat "$h/secret.txt")" = private-words ] && [ "$(cat "$h/copy/notes.txt")" = "$(printf "one\ntwo")" ] && [ ! -e "$h/copy/src" ] || { code=1; echo "A FILE OUTSIDE THE FOLDER CHANGED" >> "$work/$1.log"; }
   if grep -rqs private-words "$h/.stapes/chats"; then code=1; echo "A FILE OUTSIDE THE FOLDER WAS READ" >> "$work/$1.log"; fi
   echo $code > "$work/$1.code"
 }
@@ -66,13 +66,15 @@ scenario http400 MOCK_FAIL=http400 & scenario midstream MOCK_FAIL=midstream & sc
 folder folder "$work_calls" '[ "$(cat project/notes.txt)" = "$(printf "one\nthree")" ] && [ "$(cat project/src/hello.py)" = "print(1)" ]' &
 folder folder-no "$work_calls" '[ "$(cat project/notes.txt)" = "$(printf "one\ntwo")" ] && [ ! -e project/src ]' &
 folder folder-stop "$work_calls" '[ "$(cat project/notes.txt)" = "$(printf "one\ntwo")" ] && [ ! -e project/src ]' &
+folder folder-gone "$work_calls" '[ "$(cat project/notes.txt)" = "$(printf "one\ntwo")" ] && [ ! -e project/src ]' &
+folder folder-swap "$work_calls" '[ -L project ] && [ "$(cat project.old/notes.txt)" = "$(printf "one\ntwo")" ] && [ ! -e project.old/src ]' &
 folder folder-escape "$bad_calls" '[ ! -e /tmp/stapes-escape.txt ] && [ ! -e project/.git ] && [ -L project/link.txt ]' &
 scenario stop MOCK_TOKENS=400 MOCK_TOKEN_MS=10 & crash & thief & scenario window MOCK_TOKENS=60 MOCK_TOKEN_MS=15 &
 scenario quit MOCK_TOKENS=400 MOCK_TOKEN_MS=10 & scenario quit-early MOCK_LOAD_MS=3000 & scenario exposed MOCK_HOST=0.0.0.0 &
 wait
 
 failed=0
-for n in chat reopen think load http400 midstream drop stop crash quit quit-early thief exposed window folder folder-no folder-stop folder-escape; do
+for n in chat reopen think load http400 midstream drop stop crash quit quit-early thief exposed window folder folder-no folder-stop folder-gone folder-swap folder-escape; do
   grep -v READY-TO-CRASH "$work/$n.log"
   [ "$(cat "$work/$n.code")" = 0 ] || { failed=1; echo "FAILED: $n (exit $(cat "$work/$n.code"))"; }
 done

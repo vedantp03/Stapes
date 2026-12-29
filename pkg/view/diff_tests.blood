@@ -154,6 +154,24 @@ test "spaces and tabs can be made visible" {
     assert real.spans[0].face == .Mono && real.spans[1].face == .Mark
 }
 
+/// The rows of a line that changes, 6 characters wide.
+priv fn marked_rows(text: str) -> str {
+    let w = learned("$DOT\u{2192}$text")
+    let (r, lines) = wrap_marked(w, reveal_line(w, text, text.len(), true).rich, BASE_PT, 48.0)
+    let rows: Vec<str> = []
+    for l in lines { rows.push(std.text.join([r.text[s.from..s.to].clone() for s in l.segs], "")) }
+    std.text.join(rows, "|")
+}
+
+test "the spaces a row ends in show as dots, and what stands for a tab doesn't" {
+    assert marked_rows("abc/defgh") == "abc/|defgh"
+    assert marked_rows("abc/ defgh") == "abc/\u{B7}|defgh"
+    assert marked_rows("ab          c") == "ab\u{B7}\u{B7}\u{B7}\u{B7}|\u{B7}\u{B7}\u{B7}\u{B7}\u{B7}\u{B7}|c"
+    assert marked_rows("\t  ab cdef") == "\u{2192}\u{B7}\u{B7}|ab\u{B7}|cdef"
+    assert marked_rows("\tabcde") == "\u{2192}|abcde"
+    assert marked_rows("a b") == "a b" && marked_rows("") == ""
+}
+
 test "a path that is too long loses its middle, never its end" {
     let w = flat()
     let path = "a/very/long/way/down/to/the/place/where/notes.txt"

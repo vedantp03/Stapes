@@ -146,6 +146,7 @@ priv fn ask(mut m: app.Model, now_ms: u64) {
 /// Ends the running reply. Keeps what was written, or puts the question back if nothing was.
 priv fn finish(mut m: app.Model, now_ms: u64, stopped: bool) {
     if !m.ui.replying { return }
+    drop_queued_work(mut m)
     m.ui.replying = false
     m.waiting = false
     let .Some(at) = m.find(m.ui.replying_in) else { return }
@@ -218,7 +219,6 @@ priv fn remove_at(mut m: app.Model, at: u64) {
 
 priv fn stop_reply(mut m: app.Model, now_ms: u64) {
     if !m.ui.replying { return }
-    drop_queued_work(mut m)
     if !m.waiting { m.effects.push(.HangUp) }
     finish(mut m, now_ms, true)
 }

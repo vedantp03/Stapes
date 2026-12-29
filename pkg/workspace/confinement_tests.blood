@@ -112,6 +112,37 @@ test "a link swapped in between the question and the answer is not followed" {
     }
 }
 
+test "a project folder that is swapped for a link is not used any more, and neither is one below a link" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.test.TempDir.with_prefix("files")?
+        defer std.test.TempDir.close_quiet(move t)
+        let base = std.path.join(t.path(), "base")
+        for folder in ["work/game", "copy/game"] {
+            put("$base/$folder/notes.txt", "one")?
+            put("$base/$folder/SECRET.txt", "SECRET")?
+        }
+        let root = "$base/work/game"
+        let changes = [asked(write(root, "notes.txt", "PWNED")), asked(write(root, "new.txt", "PWNED")), asked(write(root, "src/new.txt", "PWNED"))]
+        // First the folder itself, then the one it is in.
+        for (swapped, target) in [("work/game", "../copy/game"), ("work", "copy")] {
+            std.sys.Fs.rename("$base/$swapped", "$base/kept")?
+            std.sys.Fs.symlink(target, "$base/$swapped")?
+            let before = on_disk(base)?
+            let answers: Vec<str> = [list(root, ""), read(root, "notes.txt"), said(write(root, "other.txt", "PWNED")), said(edit(root, "notes.txt", "one", "PWNED"))]
+            for change in changes { answers.push(said(apply(root, change))) }
+            for answer in answers { std.test.assert_msg(answer.starts_with("no: ") && answer.contains("goes through a link"), "$swapped: $answer") }
+            assert !instructions(root).contains("notes.txt")
+            assert on_disk(base)? == before && std.sys.Fs.read_text("$base/copy/game/notes.txt")? == "one"
+            // The real folder can still be used by its own path, and again once it is back.
+            assert read("$base/copy/game", "notes.txt") == "one"
+            std.sys.Fs.remove("$base/$swapped")?
+            std.sys.Fs.rename("$base/kept", "$base/$swapped")?
+            assert read(root, "notes.txt") == "one"
+        }
+        assert said(apply(root, changes[1])) == "Created new.txt."
+    }
+}
+
 /// Ordinary names, so that some calls work, and then ways out and ways into hidden files.
 const PIECES: [str; 48] = [
     "src", "src", "main.py", "notes.txt", "notes.txt", "new.txt", "new", "Notes.TXT", "SRC", "secret.txt", "deep.txt", "game"

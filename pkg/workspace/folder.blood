@@ -13,14 +13,15 @@ const SHARED: [str; 6] = ["/private", "/tmp", "/var/folders", "/Users", "/Users/
 /// Why the user can't give the model this folder, in words for the user, or `.None` when they can.
 ///
 /// Folders are told apart by what they are on disk and not by how their path is spelled, so another
-/// letter case, a link or a second path to the same folder makes no difference.
+/// letter case or a second path to the same folder makes no difference. A path that goes through a link is
+/// refused, because the link can lead somewhere else tomorrow. Resolve what the user picks first.
 pub fn folder_problem(folder: str, home: str) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
     if !folder.starts_with("/") { return .Some("This is not a folder. $PICK") }
     let real = std.sys.Fs.resolve(folder) catch { std.sys.IoError { .. } => return .Some("This folder can't be found. $PICK") }
     let st = std.sys.Fs.lstat(real) catch { std.sys.IoError { .. } => return .Some("This folder can't be found. $PICK") }
     if !(st.kind is .Dir) { return .Some("This is a file, not a folder. $PICK") }
     if place_problem(real, home) is .Some(problem) { return .Some(problem.clone()) }
-    access_problem(real)
+    access_problem(folder)
 }
 
 priv fn place_problem(real: str, home: str) -> Option<str> needs { std.sys.Fs } {
@@ -42,10 +43,12 @@ priv fn place_problem(real: str, home: str) -> Option<str> needs { std.sys.Fs } 
     .None
 }
 
-priv fn access_problem(real: str) -> Option<str> needs { std.os.Libc } {
-    let dir = std.os.DirFd.open_dir(real) catch {
+priv fn access_problem(folder: str) -> Option<str> needs { std.os.Libc } {
+    let dir = open_root(folder) catch {
         // macOS answers EPERM when its privacy settings are the reason.
-        std.os.Errno { code } => return .Some(if code == std.os.EPERM {
+        std.os.Errno { code } => return .Some(if code == std.os.ELOOP {
+            "The path of this folder goes through a link, which could lead somewhere else by now. Start a new chat and choose the folder again."
+        } else if code == std.os.EPERM {
             "macOS doesn't let Stapes open this folder. Allow it in System Settings, under Privacy & Security, Files & Folders."
         } else {
             "You don't have permission to open this folder. $PICK"

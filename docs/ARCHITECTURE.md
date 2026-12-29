@@ -45,13 +45,17 @@ pub fn Decoder.feed(mut d: wire.Decoder, bytes: [u8], mut out: Vec<wire.Event>)
 pub fn Decoder.finish(mut d: wire.Decoder, mut out: Vec<wire.Event>)
 
 pub struct Rescued { pub text: str, pub calls: Vec<domain.ToolCall> }
-pub fn calls_in_text(text: str, taken: u64) -> Option<wire.Rescued>   // tool requests a small model wrote as text
+pub fn calls_in_text(text: str, tools: [str], taken: u64) -> Option<wire.Rescued>   // tool requests a small model wrote as text
 ```
 
 `feed` accepts any split of the byte stream, down to one byte at a time, including splits inside a UTF-8 character, a chunk header or an SSE line.
-Text between `<think>` and `</think>` becomes `Reasoning`, but only before the answer begins. After that the tags are ordinary text.
+Text between `<think>` and `</think>` becomes `Reasoning`, but only before the answer begins.
+After that the tags are ordinary text.
 Every stream ends in exactly one `Done` or `Failed`.
 `finish` is called when the socket closes.
+`calls_in_text` only takes a readable call to one of `tools`, either as the whole reply or in tags on lines of its own, outside code blocks.
+All other text stays exactly as the model wrote it.
+Arguments of earlier calls that aren't JSON go back to the engine as `{}`, because it refuses the whole request otherwise.
 
 ### `library`
 
@@ -86,6 +90,7 @@ pub enum Outcome {
     Failed { reason: str }                    // tells the model what to do differently
 }
 pub fn folder_problem(folder: str, home: str) -> Option<str> needs { std.sys.Fs, std.os.Libc }   // why this folder can't be used
+pub const TOOL_NAMES: [str; 4]
 pub fn tools_json() -> str                    // the tool list, as the request carries it
 pub fn instructions(folder: str) -> str needs { std.os.Libc }   // the system message, with what is in the folder
 pub fn run(folder: str, name: str, arguments: str) -> workspace.Outcome needs { std.os.Libc }
@@ -99,7 +104,10 @@ The model's output is untrusted, and so is the text of the files it reads.
 No path can lead outside the folder: not `..`, not an absolute path, not a link.
 Each name is opened relative to its parent folder, which is held open, and never through a link.
 Hidden files are off limits, for reading too.
-The app asks `folder_problem` again before every request, because links in the folder's own path are followed.
+The app saves the folder's real path when the user picks it.
+A link anywhere in that path was put there later, so every tool refuses the folder then.
+The app also asks `folder_problem` before every request, so that the user hears the reason.
+A chat that was saved with a path through a link keeps its messages, but its folder is refused.
 One gap is left: a save by another program in the microseconds between the last comparison in `apply` and its rename is lost.
 There is no tool that deletes files or runs commands.
 

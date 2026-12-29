@@ -54,7 +54,8 @@ priv fn push_message(mut body: std.bytes.Bytes, mut first: bool, role: str, text
     body.push_byte('}')
 }
 
-/// The rest of an assistant message that made these calls.
+/// The rest of an assistant message that made these calls. The engine takes nothing but JSON as arguments,
+/// so `{}` stands for what isn't.
 priv fn push_calls(mut body: std.bytes.Bytes, calls: [domain.ToolCall]) {
     body.push_str(",\"tool_calls\":[")
     for i in 0..calls.len() {
@@ -64,7 +65,8 @@ priv fn push_calls(mut body: std.bytes.Bytes, calls: [domain.ToolCall]) {
         body.push_str(",\"type\":\"function\",\"function\":{\"name\":")
         std.json.push_str(mut body, calls[i].name)
         body.push_str(",\"arguments\":")
-        std.json.push_str(mut body, calls[i].arguments)
+        let readable = (try std.json.Value.parse(calls[i].arguments)) is .Ok(_)
+        std.json.push_str(mut body, if readable { calls[i].arguments } else { "{}" })
         body.push_str("}}")
     }
     body.push_str("]}")

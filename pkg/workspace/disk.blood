@@ -3,7 +3,8 @@
 /// Every name is opened relative to the folder that holds it, which is itself held open, and with the
 /// flag that makes macOS stop at a link. The opening is the check, so there is no moment between the
 /// two in which a link could be swapped in, and macOS never gets a path to follow. The project folder's
-/// own path is the exception: the user picked it, so links in it are followed.
+/// own path is opened in one go, with a flag that makes macOS stop at a link anywhere in it. The app keeps
+/// the folder's real path, so a link in it was put there after the user picked the folder.
 namespace workspace
 
 /// The most bytes `read_file` shows. About 2,500 tokens of a context of 8,192.
@@ -17,6 +18,8 @@ const LIST_BYTES: u64 = 6_000
 /// The same for the list that comes with every request.
 const START_BYTES: u64 = 1_500
 const CAN_WRITE: i32 = 2
+/// `O_NOFOLLOW_ANY` of macOS. `O_NOFOLLOW` only looks at the last name of a path.
+const NOFOLLOW_ANY: i32 = 0x2000_0000
 
 /// A text file as it is on disk now.
 priv struct Found {
@@ -169,13 +172,21 @@ priv fn create_temp(dir: std.os.DirFd, names: Vec<str>, mode: u32) -> (str, std.
     }
 }
 
+/// Opens a project folder. Fails with `ELOOP` when its path goes through a link.
+priv fn open_root(path: str) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.open_bytes(path, std.os.O_RDONLY | std.os.o_directory() | NOFOLLOW_ANY | std.os.O_CLOEXEC, 0)?
+    std.os.DirFd.from_raw(std.os.into_raw(move fd))
+}
+
 /// Opens the folder at `names`, one step at a time. `.None` when a folder on the way doesn't exist,
 /// unless `make` asks to make it.
 priv fn open_folder(root: str, names: Vec<str>, make: bool) -> Option<std.os.DirFd> needs { std.os.Libc } fails { Refusal } {
     if !root.starts_with("/") { fail Refusal { reason: "No project folder is open, so tell the user to choose one." } }
-    let dir = std.os.DirFd.open_dir(root) catch {
-        std.os.Errno { .. } => fail Refusal { reason: "The project folder can't be opened, so tell the user to check that it is still there." }
-    }
+    let dir = open_root(root) catch { std.os.Errno { code } => fail Refusal { reason: if code == std.os.ELOOP {
+        "The path of the project folder now goes through a link, so tell the user to start a new chat and choose the folder again."
+    } else {
+        "The project folder can't be opened, so tell the user to check that it is still there."
+    } } }
     errdefer std.os.DirFd.close_quiet(move dir)
     for i in 0..names.len() {
         let .Some(next) = step_into(dir, names.slice(0, i + 1), make)? else {

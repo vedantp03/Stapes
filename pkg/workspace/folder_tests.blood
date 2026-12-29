@@ -17,7 +17,7 @@ priv fn assert_refused(home: str, want: str, ends: Vec<str>) needs { std.sys.Fs,
     for end in ends { std.test.assert_eq_str(end, why("$home$end", home), want) }
 }
 
-test "a project folder in the home folder is fine, also through a link" {
+test "a project folder in the home folder is fine, but not through a link" {
     provide { std.sys.Host, std.os.Libc } {
         let base = visible_folder("fine")?
         defer std.sys.Fs.remove_tree(base) ?? ()
@@ -26,7 +26,12 @@ test "a project folder in the home folder is fine, also through a link" {
         std.sys.Fs.make_dir_all("$home/Library")?
         std.sys.Fs.make_dir_all("$home/.stapes")?
         std.sys.Fs.symlink("Desktop/My game", "$home/game")?
-        for folder in ["$home/Desktop/My game", "$home/Desktop/My game/", "$home/Desktop", "$home/game", "$home/Library/../Desktop"] {
+        std.sys.Fs.symlink("Desktop", "$home/desk")?
+        for folder in ["$home/game", "$home/desk/My game"] {
+            std.test.assert_msg(why(folder, home).starts_with("The path of this folder goes through a link"), why(folder, home))
+            std.test.assert_eq_str(folder, why(std.sys.Fs.resolve(folder)?, home), "fine")
+        }
+        for folder in ["$home/Desktop/My game", "$home/Desktop/My game/", "$home/Desktop", "$home/Library/../Desktop"] {
             std.test.assert_eq_str(folder, why(folder, home), "fine")
             // Without a home folder there is nothing more to protect in it.
             std.test.assert_eq_str(folder, why(folder, ""), "fine")

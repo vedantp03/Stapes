@@ -20,7 +20,7 @@ priv fn open_call(c: domain.Conversation) -> Option<u64> {
 
 /// Moves requests that the model wrote as text to where they belong.
 priv fn rescue_calls(mut msg: domain.ChatMessage) {
-    let .Some(got) = wire.calls_in_text(msg.text, msg.calls.len()) else { return }
+    let .Some(got) = wire.calls_in_text(msg.text, workspace.TOOL_NAMES, msg.calls.len()) else { return }
     msg.text = got.text.clone()
     msg.calls.append_cloned(got.calls)
 }
@@ -94,7 +94,7 @@ priv fn answer_change(mut m: app.Model, spot: view.Spot, call: u64, allow: bool,
     next_call(mut m, now_ms)
 }
 
-/// Forgets work that was asked for but not begun, so nothing happens after Stop.
+/// Forgets work that was asked for but not begun, so nothing happens after the reply has ended.
 priv fn drop_queued_work(mut m: app.Model) {
     m.effects.retain { e => !(e is .RunTool { .. } || e is .ApplyChange { .. }) }
 }

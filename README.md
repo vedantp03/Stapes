@@ -43,10 +43,14 @@ It speaks the OpenAI chat format, and the address changes each time the engine s
 A new chat can have a project folder.
 In that chat the model can list and read the text files in the folder, and ask to create or edit them.
 
-- **You see every change first.** Nothing is written until you click **Allow** on that change.
-- **It stays in the folder.** Paths that lead anywhere else are refused, and so are links and hidden files such as `.git` and `.env`.
-- **It can't delete files or run commands.** You run what it makes yourself.
-- **There is no undo.** Use a folder that is under version control, or a copy.
+- **You see every change first.**
+  Nothing is written until you click **Allow** on that change.
+- **It stays in the folder.**
+  Paths that lead anywhere else are refused, and so are links and hidden files such as `.git` and `.env`.
+- **It can't delete files or run commands.**
+  You run what it makes yourself.
+- **There is no undo.**
+  Use a folder that is under version control, or a copy.
 
 Use Qwen3 4B or larger for this.
 Over four rounds of five tiny projects, Qwen3 4B passed all 40 checks and Qwen3 0.6B passed 12.
@@ -61,20 +65,23 @@ A model needs all of these:
 - the **`llama`** or **`qwen3`** architecture,
 - the vocabulary of Llama 3 or Qwen, so Llama 2 and Mistral files don't run,
 - a size of about 8B or smaller: Qwen3 14B and 32B and Llama 70B don't run,
-- weights in `Q4_0`, `Q4_1`, `Q4_K`, `Q6_K`, `Q8_0`, `F16` or `BF16`. `Q4_K_M` files are fine.
+- weights in `Q4_0`, `Q4_1`, `Q4_K`, `Q6_K`, `Q8_0`, `F16` or `BF16`.
+  `Q4_K_M` files are fine.
 
 llama.blood's author checked Llama 3.2 (1B and 3B), Llama 3.1 (8B) and Qwen3 (0.6B and 4B) on Macs.
 Models that can't run still appear in the list, with the reason.
 
 ## Limits
 
-- LM Studio can also download models in Apple's MLX format. Those are not GGUF files, so Stapes doesn't show them.
+- LM Studio can also download models in Apple's MLX format.
+  Those are not GGUF files, so Stapes doesn't show them.
 - Gemma, Mistral and mixture-of-experts models don't run yet.
 - If you moved LM Studio's models to another folder, Stapes doesn't find them there.
 - Text only: no images.
 - In a folder, a model takes at most 16 steps for one message, and a file has to fit in one reply of about 3,000 tokens.
 - One reply at a time.
-- Replies are not faster than in other apps. In [llama.blood's own benchmarks](https://github.com/Heman10x-NGU/llama.blood#benchmarks), llama.cpp is ahead when one person chats.
+- Replies are not faster than in other apps.
+  In [llama.blood's own benchmarks](https://github.com/Heman10x-NGU/llama.blood#benchmarks), llama.cpp is ahead when one person chats.
 - The whole model has to fit in memory next to your other apps.
 
 ## Size and speed
@@ -134,7 +141,8 @@ Inside the app, small packages each do one job, and only `app` joins them togeth
 - [Blood](https://github.com/anomalyco/blood) by Anomaly: the language, its standard library and the `ui` package that draws the window.
 - [llama.blood](https://github.com/Heman10x-NGU/llama.blood) by Hemant: the engine that runs the models.
 
-Both are MIT licensed. [THIRD-PARTY.md](THIRD-PARTY.md) has the notices.
+Both are MIT licensed.
+[THIRD-PARTY.md](THIRD-PARTY.md) has the notices.
 
 Stapes is an independent project.
 It is not connected to or endorsed by LM Studio, Anomaly, or the authors of llama.blood.

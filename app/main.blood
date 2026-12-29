@@ -297,8 +297,9 @@ priv fn carry_out_queued(mut m: app.Model, mut w: Wires, places: Places, mut r: 
             }
             .HangUp => hang_up(mut w)
             .PickFolder => pick_folder(mut m, places)
-            .RunTool { folder, name, arguments } => app.tool_ran(mut m, workspace.run(folder, name, arguments), now_ms())
-            .ApplyChange { folder, change } => app.tool_ran(mut m, workspace.apply(folder, change), now_ms())
+            // An effect before these can have ended the reply they belong to.
+            .RunTool { folder, name, arguments } => if m.ui.replying { app.tool_ran(mut m, workspace.run(folder, name, arguments), now_ms()) }
+            .ApplyChange { folder, change } => if m.ui.replying { app.tool_ran(mut m, workspace.apply(folder, change), now_ms()) }
             .SaveConversation { conversation } => report(mut m, "This chat couldn't be saved", try store.save_conversation(places.root, conversation))
             .DeleteConversation { id } => report(mut m, "The chat's file couldn't be deleted", try store.delete_conversation(places.root, id))
             .SaveSettings => report(mut m, "Settings couldn't be saved", try store.save_settings(places.root, m.settings))
@@ -323,7 +324,11 @@ priv fn pick_folder(mut m: app.Model, places: Places) needs { std.os.Libc, std.s
         can_choose_directories: true
     }
     match try ui.desktop.open_files(ask) {
-        .Ok(.Some(paths)) => if paths.len() > 0 { app.folder_picked(mut m, paths[0], workspace.folder_problem(paths[0], places.home)) }
+        .Ok(.Some(paths)) => if paths.len() > 0 {
+            // The tools refuse a path that goes through a link.
+            let folder = std.sys.Fs.resolve(paths[0]) ?? paths[0].clone()
+            app.folder_picked(mut m, folder, workspace.folder_problem(folder, places.home))
+        }
         .Ok(.None) => {}
         .Err(_) => m.ui.notice = "The folder picker couldn't be opened."
     }

@@ -92,7 +92,7 @@ priv fn lay_diff(mut w: Widths, mut v: ui.View<view.Msg>, change: domain.FileCha
     let d = compare(before, after)
     let out = DiffView { added: d.added, removed: d.removed }
     let room = width - SIGN_W - 10.0
-    learn(mut w, mut v, "\u{00B7}\u{2192}")
+    learn(mut w, mut v, "$DOT\u{2192}")
     if d.head > 0 { out.rows.push(DiffRow { kind: .Skipped, from: count_lines(after, 0, d.head) }) }
     let n = d.lines.len()
     let spaces_only = d.added + d.removed > 0
@@ -150,8 +150,9 @@ priv fn lay_line(mut w: Widths, mut v: ui.View<view.Msg>, text: str, l: DiffLine
     let changed = !(l.side is .Same)
     let step = w.mono * scale_of(CODE_PT)
     let coded = false
-    if is_plain(text, l.from, end, changed) && !marks {
-        if (end - l.from).to_f32() * step <= room { out.rows.push(DiffRow { kind, from: l.from, to: end }) } else {
+    let fits = (end - l.from).to_f32() * step <= room
+    if is_plain(text, l.from, end, changed) && !marks && (fits || !changed) {
+        if fits { out.rows.push(DiffRow { kind, from: l.from, to: end }) } else {
             let line: view str = text[l.from..end]
             for part in wrap(w, line, [Span { from: 0, to: line.len(), face: .Mono }], CODE_PT, room) {
                 out.rows.push(DiffRow { kind, first: part.from == 0, from: l.from + part.from, to: l.from + part.to })
@@ -162,10 +163,11 @@ priv fn lay_line(mut w: Widths, mut v: ui.View<view.Msg>, text: str, l: DiffLine
         learn(mut w, mut v, line)
         let r = reveal_line(w, line, if marks { 0 } else if changed { before_blanks(line, 0, line.len()) } else { line.len() }, changed)
         coded = r.coded
-        for part in wrap(w, r.rich.text, r.rich.spans, CODE_PT, room) {
+        let (rich, parts) = if changed { wrap_marked(w, r.rich, CODE_PT, room) } else { (r.rich.clone(), wrap(w, r.rich.text, r.rich.spans, CODE_PT, room)) }
+        for part in parts {
             out.rows.push(DiffRow { kind, first: part.from == 0, odd: .Some(out.odd.len()), from: part.from, to: part.to })
         }
-        out.odd.push(move r.rich)
+        out.odd.push(move rich)
     }
     if !ended { out.rows.push(DiffRow { kind: .Unended }) }
     coded
@@ -278,6 +280,8 @@ priv struct Card {
     creates: bool
     head: Rich
     head_lines: Vec<Line>
+    /// The heading for a screen reader, without the dots.
+    spoken: str
     /// The path on one line, shortened, for above the buttons of a card that is taller than the screen.
     path: Option<Rich>
     diff: DiffView
@@ -304,6 +308,7 @@ priv fn lay_calls(mut w: Widths, mut v: ui.View<view.Msg>, m: domain.ChatMessage
 
 priv fn lay_card(mut w: Widths, mut v: ui.View<view.Msg>, at: view.CallSpot, change: domain.FileChange, gap: f32, set: Setting, mut st: Stack) {
     let inner = set.width - 2.0 * CARD_PAD
+    learn(mut w, mut v, DOT)
     learn(mut w, mut v, change.path)
     let name = reveal_name(w, change.path, .Code)
     let head = Rich {}
@@ -312,7 +317,8 @@ priv fn lay_card(mut w: Widths, mut v: ui.View<view.Msg>, at: view.CallSpot, cha
     head.text.push(name.rich.text)
     for s in name.rich.spans { head.spans.push(Span { from: s.from + shift, to: s.to + shift, ..s }) }
     append(mut head, "?", .Strong)
-    let head_lines = wrap(w, head.text, head.spans, BASE_PT, inner - 28.0)
+    let spoken = head.text.clone()
+    let (shown, head_lines) = wrap_marked(w, head, BASE_PT, inner - 28.0)
     let s = lay_diff(mut w, mut v, change, if name.coded { CODED_NAME } else { "" }, inner)
     let h = 2.0 * CARD_PAD + height_of(head_lines, BODY_LINE) + CARD_GAP + diff_height(s) + CARD_GAP + CARD_FOOT
     let path: Option<Rich> = .None
@@ -320,7 +326,7 @@ priv fn lay_card(mut w: Widths, mut v: ui.View<view.Msg>, at: view.CallSpot, cha
         path = .Some(shorten(w, reveal_name(w, change.path, .Mono).rich, UI_PT, inner - 160.0))
         h += CARD_PATH + notes_height(s)
     }
-    push_row(mut st, gap, h, .Ask { card: Card { at, creates: change.creates, head: move head, head_lines: move head_lines, path: move path, diff: move s } })
+    push_row(mut st, gap, h, .Ask { card: Card { at, creates: change.creates, head: move shown, head_lines: move head_lines, spoken: move spoken, path: move path, diff: move s } })
 }
 
 priv fn lay_call(mut w: Widths, mut v: ui.View<view.Msg>, at: view.CallSpot, c: domain.ToolCall, phase: Phase, gap: f32, set: Setting, mut st: Stack) {
@@ -484,7 +490,7 @@ priv fn draw_card(mut v: ui.View<view.Msg>, c: Card, change: domain.FileChange, 
     let quiet = faces(mut v, UI_PT, c_muted())
     let head_h = height_of(c.head_lines, BODY_LINE)
     v.col("card", ui.Box { w: .Fill, h: .Fill, style, pad: ui.Insets.all(CARD_PAD) }) { mut v =>
-        v.describe(0, c.head.text)
+        v.describe(0, c.spoken)
         v.row("head", ui.Box { h: .Fixed(head_h), gap: 8.0 }) { mut v =>
             v.row("mark", ui.Box { w: .Fixed(18.0), h: .Fixed(BODY_LINE), align: .Center }) { mut v => icon(mut v, "icon", if c.creates { "doc.badge.plus" } else { "pencil" }, 14.0, c_rose()) }
             rich_lines(mut v, "lines", c.head.text, c.head_lines, BODY_LINE, head, false, Seen { y: seen.y + CARD_PAD, height: seen.height })

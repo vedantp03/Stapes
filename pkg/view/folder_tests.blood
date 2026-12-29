@@ -258,6 +258,40 @@ test "a long line is wrapped in full" {
     assert shown.contains(line)
 }
 
+test "two commands that differ in one space look different, wherever the line wraps" {
+    let dots: u64 = 0
+    for pad in 0..130u64 {
+        let start = "echo ${"x".repeat(pad)}; rm -rf /a/rather/long/path/to/the/build/"
+        let (apart, joined) = (words_for(a_change("a.sh", false, "", "$start src\n")), words_for(a_change("a.sh", false, "", "${start}src\n")))
+        // Between two words in one row, or as a dot. At the end of a row nobody would see it.
+        std.test.assert_msg(apart != joined && (apart.contains("build/ src") || apart.contains("build/\u{B7}")), "$pad: the space is hidden in $apart")
+        if apart.contains("build/\u{B7}") { dots += 1 }
+    }
+    // Otherwise no row ended in that space, and this test would prove nothing.
+    assert dots > 0
+}
+
+test "a space at the end of a row of the heading shows as a dot, and is read out as a space" {
+    let dots: u64 = 0
+    for pad in 0..90u64 {
+        let path = "${"x".repeat(pad)}/my- notes.txt"
+        let said = words_for(a_change(path, true, "", "x\n"))
+        assert said.contains("Create $path?") && !said.contains("Create \u{B7}")
+        if said.contains("my-\u{B7}") { dots += 1 }
+    }
+    assert dots > 0
+}
+
+test "a long run of spaces shows in full, wherever the line wraps" {
+    for before in [0u64, 1, 60, 90, 120] {
+        for (kind, change) in [
+            ("new", a_change("a", false, "", "${"x".repeat(before)}${" ".repeat(500)}y\n"))
+            ("gone", a_change("a", false, "${"x".repeat(before)}${" ".repeat(500)}y\n", ""))
+            ("with a tab", a_change("a", false, "", "\t${"x".repeat(before)}${" ".repeat(500)}y\n"))
+        ] { std.test.assert_eq("$kind after $before", words_for(change).split("\u{B7}").len() - 1, 500) }
+    }
+}
+
 test "the steps of one reply share one line of numbers and one Copy" {
     let steps: Vec<domain.ChatMessage> = [
         a_step("I'll look.", [a_call("read_file", "a.txt", .Done, "x")])

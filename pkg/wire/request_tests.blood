@@ -69,11 +69,23 @@ test "a chat with a folder sends its tools, its instructions, and what became of
     assert sent.index(0)?.field("type")?.as_str()? == "function"
     assert sent.index(0)?.field("function")?.field("name")?.as_str()? == "read_file"
     assert sent.index(0)?.field("function")?.field("arguments")?.as_str()? == "{\"path\":\"a \\\"b\\\".txt\"}"
+    assert sent.index(1)?.field("function")?.field("arguments")?.as_str()? == "{}"
     assert m.index(3)?.field("role")?.as_str()? == "tool"
     assert m.index(3)?.field("tool_call_id")?.as_str()? == "call_1"
     assert m.index(3)?.field("content")?.as_str()? == "line 1\nline 2"
     assert m.index(4)?.field("tool_call_id")?.as_str()? == "call_2"
     assert m.index(4)?.field("content")?.as_str()? == "The user said no."
+}
+
+test "arguments that aren't JSON go to the engine as an empty object" {
+    // llama.blood answers 400 to the first two.
+    for (written, want) in [("not json", "{}"), ("{\"path\": \"a.t", "{}"), ("", "{}"), ("{}", "{}"), ("[1]", "[1]"), ("{\"path\": \"a\"}", "{\"path\": \"a\"}")] {
+        let call = domain.ToolCall { id: "call_1", name: "read_file", arguments: written.clone(), state: .Failed, result: "Send JSON." }
+        let work = domain.ChatMessage { role: .Assistant, text: "", calls: [call] }
+        let body = body_of(wire.chat_request(1, [turn(.User, "Read it"), work], wire.ChatOptions { max_tokens: 9, thinking: false }))?
+        let sent = std.json.Cursor.new(body).field("messages")?.index(1)?.field("tool_calls")?.index(0)?.field("function")?.field("arguments")?.as_str()?
+        std.test.assert_eq_str(written, sent, want)
+    }
 }
 
 test "a plain chat mentions no tools" {

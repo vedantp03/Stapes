@@ -415,6 +415,7 @@ priv struct SentField { r#type: str, description: str }
 test "the tool list is JSON, small, and names the four tools" {
     let tools = std.json.decode<Vec<SentTool>>(tools_json())?
     assert std.text.join([t.function.name.clone() for t in tools], " ") == "list_files read_file write_file edit_file"
+    assert std.text.join(TOOL_NAMES.to_vec(), " ") == "list_files read_file write_file edit_file"
     assert tools.all { t => t.r#type == "function" && t.function.parameters.r#type == "object" }
     let fields = [std.text.join(t.function.parameters.properties.keys_view().to_vec(), " ") for t in tools]
     assert fields == ["path", "path", "path content", "path old_text new_text"]

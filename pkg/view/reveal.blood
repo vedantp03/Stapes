@@ -2,6 +2,8 @@
 /// by what they see, so a character that would hide, turn around or cover others is drawn as its code.
 namespace view
 
+/// How a space is drawn where it could be overlooked.
+priv const DOT: str = "\u{00B7}"
 /// The most characters drawn on top of each other. No written language needs more.
 priv const MOST_STACKED: u64 = 8
 
@@ -118,7 +120,7 @@ priv fn reveal_line(w: Widths, text: str, marks_from: u64, arrows: bool) -> Reve
         let (c, len) = ui.utf8_scalar(text, i, n)
         if c == '\t' || c == ' ' {
             append(mut out.rich, text[run..i], .Mono)
-            if c == ' ' { append(mut out.rich, "\u{00B7}", .Mark) } else if arrows { append(mut out.rich, "\u{2192}   ", .Mark) } else { append(mut out.rich, TAB, .Mono) }
+            if c == ' ' { append(mut out.rich, DOT, .Mark) } else if arrows { append(mut out.rich, "\u{2192}   ", .Mark) } else { append(mut out.rich, TAB, .Mono) }
             run = i + len
         } else if is_hidden(c) || !is_measured(w, c) || piled(mut pile, text, i) {
             append(mut out.rich, text[run..i], .Mono)
@@ -131,6 +133,39 @@ priv fn reveal_line(w: Widths, text: str, marks_from: u64, arrows: bool) -> Reve
     append(mut out.rich, text[run..n], .Mono)
     keep_order(mut out.rich)
     out
+}
+
+/// Wraps text from `reveal_line` or `reveal_name` so that the spaces at the end of a row show, as dots.
+/// Without them "a/ b" and "a/b" look the same when the row ends between the two. Dots that don't fit behind
+/// the last word get rows of their own. Returns the text with the dots, and its lines. `w` must have learned `DOT`.
+priv fn wrap_marked(w: Widths, r: Rich, pt: f32, width: f32) -> (Rich, Vec<Line>) {
+    let out = Rich {}
+    let rows: Vec<(u64, u64)> = []
+    let dot = advance(w, DOT, 0, .Mark) * scale_of(pt)
+    let span: u64 = 0
+    // Narrower by one dot, so that a single space always fits behind the word before it.
+    for part in wrap(w, r.text, r.spans, pt, width - dot) {
+        let from = out.text.len()
+        for s in part.segs { append(mut out, r.text[s.from..s.to], s.face) }
+        let at = before_spaces(r.text, part.from, part.to)
+        let rest = width - part.w + (part.to - at).to_f32() * dot
+        while span < r.spans.len() && r.spans[span].to <= at { span += 1 }
+        // The room behind an arrow and the space before a path are not in the text itself.
+        if span < r.spans.len() && r.spans[span].face is .Mark | .Strong { at = std.num.min<u64>(r.spans[span].to, part.to) }
+        let left = part.to - at
+        let fit = std.num.max<u64>((rest / dot).to_u64(), 1)
+        while left > fit {
+            append(mut out, DOT.repeat(fit), .Mark)
+            rows.push((from, out.text.len()))
+            from = out.text.len()
+            left -= fit
+            fit = std.num.max<u64>((width / dot).to_u64(), 1)
+        }
+        append(mut out, DOT.repeat(left), .Mark)
+        rows.push((from, out.text.len()))
+    }
+    let lines = [cut_line(out.text, out.spans, row.0, row.1, 0.0) for row in rows]
+    (out, lines)
 }
 
 /// Counts the characters that share one place on the line.
