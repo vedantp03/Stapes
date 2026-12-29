@@ -87,10 +87,10 @@ test "stop keeps a partial reply and marks it" {
     say(mut m, "hello", 1u64)
     app.reply_event(mut m, .Text { text: "Par" }, 5u64)
     let _ = effects(mut m)
-    app.update(mut m, .Stop, 9u64)
+    app.update(mut m, .Stop, 900u64)
     assert effects(mut m) == "hangup, save 2"
     assert m.ui.conversations[0].messages[1].stopped && m.ui.conversations[0].messages[1].text == "Par"
-    app.reply_event(mut m, .Text { text: "late" }, 10u64)
+    app.reply_event(mut m, .Text { text: "late" }, 901u64)
     assert m.ui.conversations[0].messages[1].text == "Par"
 }
 
@@ -98,7 +98,7 @@ test "stop before any text gives the question back" {
     let m = ready()
     say(mut m, "hello", 1u64)
     let _ = effects(mut m)
-    app.update(mut m, .Stop, 2u64)
+    app.update(mut m, .Stop, 900u64)
     assert effects(mut m) == "hangup, delete 1"
     assert m.ui.composer.value == "hello" && m.ui.conversations.is_empty() && m.ui.selected is .None
 }
@@ -259,4 +259,31 @@ test "a reply's thinking opens and closes" {
     assert m.ui.open_reasoning == .Some(spot)
     app.update(mut m, .ToggleReasoning { spot }, 2u64)
     assert m.ui.open_reasoning == .None
+}
+
+test "a double click on Send doesn't also press Stop" {
+    let m = ready()
+    say(mut m, "hello", 1000u64)
+    app.update(mut m, .Stop, 1300u64)
+    assert m.ui.replying && m.ui.composer.value.is_empty()
+    app.reply_event(mut m, .Text { text: "Hi" }, 1310u64)
+    app.update(mut m, .Stop, 1600u64)
+    assert !m.ui.replying && m.ui.conversations[0].messages[1].stopped
+}
+
+test "Stop still works if the clock was set back" {
+    let m = ready()
+    say(mut m, "hello", 9000u64)
+    app.reply_event(mut m, .Text { text: "Hi" }, 9001u64)
+    app.update(mut m, .Stop, 20u64)
+    assert !m.ui.replying
+}
+
+test "no speed is made up when the engine never counted the tokens" {
+    let m = ready()
+    say(mut m, "hello", 1000u64)
+    for i in 0..30 { app.reply_event(mut m, .Text { text: "a " }, 1100u64 + i * 10u64) }
+    app.update(mut m, .Stop, 2000u64)
+    assert m.ui.conversations[0].messages[1].tokens == 0u64
+    assert m.ui.conversations[0].messages[1].tokens_per_sec_x10() == 0u64
 }

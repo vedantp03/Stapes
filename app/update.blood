@@ -1,6 +1,9 @@
 /// What each message and each piece of engine news does to the model.
 namespace app
 
+/// The longest pause between the two clicks of a double click, as macOS has it by default.
+const DOUBLE_CLICK_MS: u64 = 500
+
 /// Applies one window message at wall-clock time `now_ms`.
 pub fn update(mut m: app.Model, move msg: view.Msg, now_ms: u64) {
     match move msg {
@@ -19,7 +22,11 @@ pub fn update(mut m: app.Model, move msg: view.Msg, now_ms: u64) {
         .ConfirmDelete { id } => delete_conversation(mut m, id)
         .Composer { change } => { let _ = m.ui.composer.apply_change(change) }
         .Send => send(mut m, now_ms)
-        .Stop => stop_reply(mut m, now_ms)
+        .Stop => {
+            // Stop takes Send's place, so the second half of a double click lands on it.
+            let just_sent = now_ms >= m.sent_ms && now_ms - m.sent_ms < DOUBLE_CLICK_MS
+            if !just_sent { stop_reply(mut m, now_ms) }
+        }
         .CopyText { text } => m.effects.push(.Copy { text })
         .OpenSheet { sheet } => m.ui.sheet = sheet
         .CloseSheet => m.ui.sheet = .None
@@ -58,6 +65,7 @@ priv fn send(mut m: app.Model, now_ms: u64) {
     m.ui.scroll = .Bottom
     m.ui.notice = ""
     m.ui.replying = true
+    m.sent_ms = now_ms
     m.ui.replying_in = m.ui.conversations[at].id
     match m.ui.engine {
         .Ready { .. } => ask(mut m, now_ms)
@@ -117,7 +125,6 @@ priv fn finish(mut m: app.Model, now_ms: u64, stopped: bool) {
     m.ui.conversations[at].messages[last].stopped = stopped
     m.ui.conversations[at].messages[last].total_ms = now_ms - std.num.min(m.asked_ms, now_ms)
     m.ui.conversations[at].messages[last].first_token_ms = m.first_ms - std.num.min(m.asked_ms, m.first_ms)
-    if m.ui.conversations[at].messages[last].tokens == 0u64 { m.ui.conversations[at].messages[last].tokens = m.pieces }
     m.ui.conversations[at].updated_ms = now_ms
     m.effects.push(.SaveConversation { conversation: m.ui.conversations[at].clone() })
 }

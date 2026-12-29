@@ -62,18 +62,20 @@ pub fn Engine.start(cfg: engine.Config) -> engine.Engine needs { std.sys.Fs, std
 /// The port the engine was told to listen on, or 0 when it could not start.
 pub fn Engine.port(e: engine.Engine) -> u16 { e.port }
 
-/// True when the engine itself, and not some other program, is listening on its port. Ask before the
-/// first chat: the port is free while the model loads, so another program could take it and answer
-/// `/health`. Takes about 20 ms.
+/// True when the engine itself, and not some other program, is listening on its port, and nothing
+/// outside this Mac can reach it. Ask before the first chat: the port is free while the model loads, so
+/// another program could take it and answer `/health`. Takes about 20 ms.
 pub fn Engine.listening(e: engine.Engine) -> bool needs { std.sys.Process } {
     let .Running { child, .. } = e.state else { return false }
     let cmd = std.sys.command("/usr/sbin/lsof")
-    cmd.args = ["-nP", "-a", "-g", "${child.pid()}", "-iTCP@127.0.0.1:${e.port}", "-sTCP:LISTEN", "-t"]
+    cmd.args = ["-nP", "-a", "-g", "${child.pid()}", "-iTCP", "-sTCP:LISTEN", "-Fn"]
     cmd.stdout = .Capture
     cmd.stderr = .Null
     cmd.timeout_ns = 1_000_000_000
     let out = try { std.sys.Process.run_status(cmd)? } catch { _ => return false }
-    out.status == .Code(0) && !out.stdout.trim().is_empty()
+    // One line per socket, such as "n127.0.0.1:51377". "n*:51377" would be open to the network.
+    let sockets = [line.trim().clone() for line in out.stdout.lines() if line.starts_with("n")]
+    out.status == .Code(0) && sockets.contains("n127.0.0.1:${e.port}") && sockets.all { s => s.starts_with("n127.0.0.1:") }
 }
 
 /// Why the engine is no longer running, or `.None` while it is. Never waits. Call it regularly: it

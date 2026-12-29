@@ -22,6 +22,8 @@ pub struct Model {
     /// True while a sent message waits for the engine to finish loading.
     pub waiting: bool = false
     pub asked_ms: u64 = 0u64
+    /// When Send was last pressed, which is earlier if the model still had to load.
+    pub sent_ms: u64 = 0u64
     pub first_ms: u64 = 0u64
     pub pieces: u64 = 0u64
 }

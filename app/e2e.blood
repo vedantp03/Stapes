@@ -81,7 +81,7 @@ priv fn play(scenario: str, mut m: app.Model, mut w: app.Wires, places: app.Plac
         return .None
     }
     if scenario == "stop" || scenario == "crash" {
-        if !until(mut m, mut w, places, mut r, { x => x.pieces > 5u64 }) { return .Some("no reply started: ${m.ui.notice}") }
+        if !until(mut m, mut w, places, mut r, { x => x.pieces > 5u64 && app.now_ms() > x.sent_ms + 600u64 }) { return .Some("no reply started: ${m.ui.notice}") }
         if scenario == "stop" { app.update(mut m, .Stop, app.now_ms()) } else { std.sys.Stdio.eprintln("READY-TO-CRASH") }
         if !until(mut m, mut w, places, mut r, { x => !x.ui.replying }) { return .Some("the reply never ended") }
         if !last_reply(m).stopped || last_reply(m).text.is_empty() { return .Some("the partial reply was lost") }

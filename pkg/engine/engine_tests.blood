@@ -453,3 +453,21 @@ test "a request too big to send at once is finished by later reads" {
         assert (read_all(mut l, 5) ?? "failed") == ""
     }
 }
+
+test "an engine that listens to the whole network is not accepted" {
+    provide { std.sys.Host } {
+        for address in ["0.0.0.0", "127.0.0.1"] {
+            let dir = std.test.TempDir.new()?
+            defer std.test.TempDir.close_quiet(move dir)
+            // Listens as an engine should, and also on `address` with a port of its own.
+            let script = "exec /usr/bin/python3 -c 'import socket,sys,time\na=socket.create_server((\"127.0.0.1\",int(sys.argv[3])))\nb=socket.create_server((\"$address\",0))\nprint(\"up\",flush=True)\ntime.sleep(60)' \"$$@\""
+            let cfg = config(dir, program(dir, script)?)?
+            let e = engine.Engine.start(cfg)
+            errdefer engine.Engine.stop(move e)
+            let deadline = std.sys.Clock.now() + 10 * SECOND_NS
+            while !std.sys.Fs.read_text(cfg.log_path)?.contains("up") && std.sys.Clock.now() < deadline { std.sys.Clock.sleep(std.time.millis(20)) }
+            std.test.assert_eq(address, e.listening(), address == "127.0.0.1")
+            engine.Engine.stop(move e)
+        }
+    }
+}
