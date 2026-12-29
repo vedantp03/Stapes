@@ -22,7 +22,7 @@ linear struct Wires {
 struct Places { root: str, home: str, program: str }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live } { run() }
+    provide { std.sys.Host, std.os.Libc, workspace.Attributes, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live } { run() }
 }
 
 fn now_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000i64).to_u64() }
@@ -44,7 +44,7 @@ fn engine_program() -> str needs { std.sys.Env, std.sys.Process } {
     std.path.normalize(std.path.join(folder, "../Resources/llama-blood-server"))
 }
 
-priv fn run() -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Process, ui.WindowHost, ui.desktop.Host } {
+priv fn run() -> u8 needs { std.os.Libc, workspace.Attributes, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Process, ui.WindowHost, ui.desktop.Host } {
     let places = find_places()
     let m = app.Model {}
     restore(mut m, places)
@@ -58,14 +58,14 @@ priv fn run() -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Clock,
 }
 
 /// Saves what a running reply has written so far. The window is closed or closing by now.
-fn say_goodbye(mut m: app.Model, mut w: Wires, places: Places, mut r: ui.app.Runner<ui.app.Main, view.Msg>) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, ui.WindowHost, ui.desktop.Host } {
+fn say_goodbye(mut m: app.Model, mut w: Wires, places: Places, mut r: ui.app.Runner<ui.app.Main, view.Msg>) needs { std.os.Libc, workspace.Attributes, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, ui.WindowHost, ui.desktop.Host } {
     app.update(mut m, .Quit, now_ms())
     let _ = carry_out(mut m, mut w, places, mut r)
 }
 
 /// One turn of the window: sleeps until something happens, tells `update`, then carries out what it
 /// asked for. Returns false when the app should close.
-fn turn(mut m: app.Model, mut w: Wires, places: Places, mut r: ui.app.Runner<ui.app.Main, view.Msg>) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, ui.WindowHost, ui.desktop.Host } {
+fn turn(mut m: app.Model, mut w: Wires, places: Places, mut r: ui.app.Runner<ui.app.Main, view.Msg>) -> bool needs { std.os.Libc, workspace.Attributes, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, ui.WindowHost, ui.desktop.Host } {
     let fd = watched(w)
     let every = poll_every(m, w)
     let blinks = m.ui.composer.blinks()
@@ -246,7 +246,7 @@ fn shut_down(move w: Wires) needs { std.sys.Net, std.sys.Process } {
 }
 
 /// Carries out the queued effects in order. Returns false when the app should quit.
-fn carry_out(mut m: app.Model, mut w: Wires, places: Places, mut r: ui.app.Runner<ui.app.Main, view.Msg>) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, ui.WindowHost, ui.desktop.Host } {
+fn carry_out(mut m: app.Model, mut w: Wires, places: Places, mut r: ui.app.Runner<ui.app.Main, view.Msg>) -> bool needs { std.os.Libc, workspace.Attributes, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, ui.WindowHost, ui.desktop.Host } {
     if m.effects.is_empty() { return true }
     let stay = true
     // Doing what the model asked for leads to the next thing it asked for.
@@ -255,7 +255,7 @@ fn carry_out(mut m: app.Model, mut w: Wires, places: Places, mut r: ui.app.Runne
     stay
 }
 
-priv fn carry_out_queued(mut m: app.Model, mut w: Wires, places: Places, mut r: ui.app.Runner<ui.app.Main, view.Msg>) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, ui.WindowHost, ui.desktop.Host } {
+priv fn carry_out_queued(mut m: app.Model, mut w: Wires, places: Places, mut r: ui.app.Runner<ui.app.Main, view.Msg>) -> bool needs { std.os.Libc, workspace.Attributes, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, ui.WindowHost, ui.desktop.Host } {
     let todo = std.mem.replace(mut m.effects, [])
     let stay = true
     for e in todo {

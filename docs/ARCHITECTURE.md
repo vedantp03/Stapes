@@ -94,7 +94,7 @@ pub const TOOL_NAMES: [str; 4]
 pub fn tools_json() -> str                    // the tool list, as the request carries it
 pub fn instructions(folder: str) -> str needs { std.os.Libc }   // the system message, with what is in the folder
 pub fn run(folder: str, name: str, arguments: str) -> workspace.Outcome needs { std.os.Libc }
-pub fn apply(folder: str, change: domain.FileChange) -> workspace.Outcome needs { std.os.Libc }
+pub fn apply(folder: str, change: domain.FileChange) -> workspace.Outcome needs { std.os.Libc, workspace.Attributes }
 ```
 
 The tools are `list_files`, `read_file`, `write_file` and `edit_file`.
@@ -109,6 +109,7 @@ A link anywhere in that path was put there later, so every tool refuses the fold
 The app also asks `folder_problem` before every request, so that the user hears the reason.
 A chat that was saved with a path through a link keeps its messages, but its folder is refused.
 One gap is left: a save by another program in the microseconds between the last comparison in `apply` and its rename is lost.
+A changed file keeps its permissions, its access list and its extended attributes, such as Finder tags, but not its creation date.
 There is no tool that deletes files or runs commands.
 
 ### `engine`

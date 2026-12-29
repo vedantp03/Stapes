@@ -4,7 +4,7 @@ namespace app.e2e
 const LIMIT_MS: u64 = 15_000
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Memory } {
+    provide { std.sys.Host, std.os.Libc, workspace.Attributes, ui.WindowHost, ui.desktop.Host.Memory } {
         let args = std.os.args()
         let scenario = if args.len() > 0 { args[0].clone() } else { "chat" }
         let r = ui.app.Runner.open_headless<ui.app.Main, view.Msg>()
@@ -25,7 +25,7 @@ pub fn main() -> u8 {
 }
 
 /// Runs the app's loop until `done`, or gives up. Returns whether `done` came true.
-priv fn until(mut m: app.Model, mut w: app.Wires, places: app.Places, mut r: ui.app.Runner<ui.app.Main, view.Msg>, done: (app.Model) -> bool) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, ui.WindowHost, ui.desktop.Host } {
+priv fn until(mut m: app.Model, mut w: app.Wires, places: app.Places, mut r: ui.app.Runner<ui.app.Main, view.Msg>, done: (app.Model) -> bool) -> bool needs { std.os.Libc, workspace.Attributes, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, ui.WindowHost, ui.desktop.Host } {
     let start = app.now_ms()
     while app.now_ms() < start + LIMIT_MS {
         let _ = app.carry_out(mut m, mut w, places, mut r)
@@ -46,7 +46,7 @@ priv fn last_reply(m: app.Model) -> domain.ChatMessage {
     c.messages[c.messages.len() - 1].clone()
 }
 
-priv fn play(scenario: str, mut m: app.Model, mut w: app.Wires, places: app.Places, mut r: ui.app.Runner<ui.app.Main, view.Msg>) -> Option<str> needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Stdio, ui.WindowHost, ui.desktop.Host, ui.desktop.MemoryDesktopCtrl } {
+priv fn play(scenario: str, mut m: app.Model, mut w: app.Wires, places: app.Places, mut r: ui.app.Runner<ui.app.Main, view.Msg>) -> Option<str> needs { std.os.Libc, workspace.Attributes, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Stdio, ui.WindowHost, ui.desktop.Host, ui.desktop.MemoryDesktopCtrl } {
     if m.ui.models.is_empty() || m.ui.model is .None { return .Some("no usable model found") }
     if scenario == "reopen" {
         if m.ui.conversations.len() != 1u64 { return .Some("expected 1 saved chat, found ${m.ui.conversations.len()}") }
@@ -146,7 +146,7 @@ priv fn asking(m: app.Model) -> Option<(view.Spot, u64, domain.FileChange)> {
 
 /// The model works in `~/project`, which is picked through the link `~/shortcut`. Each change is answered as a
 /// user would, after looking at it. `tools/e2e.sh` says what the stand-in asks for and checks the files afterwards.
-priv fn play_folder(scenario: str, mut m: app.Model, mut w: app.Wires, places: app.Places, mut r: ui.app.Runner<ui.app.Main, view.Msg>) -> Option<str> needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Stdio, ui.WindowHost, ui.desktop.Host, ui.desktop.MemoryDesktopCtrl } {
+priv fn play_folder(scenario: str, mut m: app.Model, mut w: app.Wires, places: app.Places, mut r: ui.app.Runner<ui.app.Main, view.Msg>) -> Option<str> needs { std.os.Libc, workspace.Attributes, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Stdio, ui.WindowHost, ui.desktop.Host, ui.desktop.MemoryDesktopCtrl } {
     let project = std.path.join(places.home, "project")
     let real = std.sys.Fs.resolve(project) ?? ""
     for (path, usable) in [(places.home.clone(), false), (std.path.join(places.home, "shortcut"), true)] {

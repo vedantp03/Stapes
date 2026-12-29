@@ -218,8 +218,6 @@ priv fn path_of(c: domain.ToolCall) -> str {
 
 /// What to say about a call: the words before the path, or in its place when it has none.
 priv fn call_words(c: domain.ToolCall, phase: Phase, has_path: bool) -> str {
-    // The model wrote something that isn't a request for a tool.
-    if c.name.is_empty() { return "The model sent a request that couldn't be read" }
     let creates = if c.change is .Some(change) { change.creates } else { false }
     let (plain, doing, done) = match c.name {
         "read_file" => ("read", "Reading", "Read")
@@ -248,7 +246,6 @@ priv fn call_icon(c: domain.ToolCall, phase: Phase) -> str {
 
 /// Why nothing came of a call, or "".
 priv fn call_reason(c: domain.ToolCall, phase: Phase) -> str {
-    if c.name.is_empty() { return "" }
     match phase {
         .Failed => std.text.trim(c.result.replace("\n", " "))
         .Refused => if c.result.starts_with(SAID_NO) { "You didn't allow it." } else { "The reply ended first." }

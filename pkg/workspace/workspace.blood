@@ -86,7 +86,7 @@ pub fn run(folder: str, name: str, arguments: str) -> workspace.Outcome needs { 
 
 /// Makes a change that the user has allowed. The change is checked again from the start, because it
 /// may have waited for hours or come from a saved chat.
-pub fn apply(folder: str, change: domain.FileChange) -> workspace.Outcome needs { std.os.Libc } {
+pub fn apply(folder: str, change: domain.FileChange) -> workspace.Outcome needs { std.os.Libc, workspace.Attributes } {
     try {
         let names = file_names(change.path)?
         check_text(change.after)?
@@ -141,7 +141,8 @@ priv fn edit_file(folder: str, arguments: str) -> workspace.Outcome needs { std.
     if file.len > FILE_MAX {
         fail Refusal { reason: "${shown(names)} is too big to change, so tell the user what to change in it." }
     }
-    if file.text.contains("\r\n") && !file.text.contains(old) {
+    let has_plain = file.text.replace("\r\n", "").contains("\n")
+    if file.text.contains("\r\n") && (!has_plain || !file.text.contains(old)) {
         // A file with Windows line ends. Models write plain ones.
         old = with_crlf(old)
         new = with_crlf(new)

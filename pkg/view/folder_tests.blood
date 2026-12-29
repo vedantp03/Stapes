@@ -421,14 +421,6 @@ test "the foot stays inside its column in the smallest window" {
     assert words_on(w).contains("first token after 12.3 s")
 }
 
-test "a request that couldn't be read is one quiet line without the raw text" {
-    let d = folder_desk(false, [a_step("", [domain.ToolCall { id: "c", name: "", arguments: "{\"pa", state: .Failed, result: "It was not JSON: {\"pa" }])])
-    let w = open_scene(d)
-    let said = words_on(w)
-    assert said.contains("The model sent a request that couldn't be read") && !said.contains("{\"pa") && !said.contains("not JSON")
-    assert !said.contains("Couldn't")
-}
-
 priv fn left_of(w: ui.Scene<view.Msg>, id: ui.Id) -> f32 { if w.rect_of(id) is .Some(r) { r.x } else { -9999.0 } }
 
 test "warnings are in sight beside the buttons, however long the change is" {

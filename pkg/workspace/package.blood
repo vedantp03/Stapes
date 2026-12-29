@@ -4,6 +4,6 @@ Package {
     caps: [.Fs]
     test_caps: [.Env, .Fs, .Process, .Scheduler]
     deps: [Dep { name: "domain", source: .Path { path: "../domain" } }]
-    // Only for `std.os.Libc`: opening a name relative to a folder that is already open.
-    ffi: Ffi {}
+    // `std.os.Libc` opens a name relative to a folder that is already open. The rest is `Attributes`.
+    ffi: Ffi { symbols: ["fcopyfile"] }
 }

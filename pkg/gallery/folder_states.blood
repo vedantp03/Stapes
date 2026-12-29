@@ -133,9 +133,8 @@ priv fn folder_shots(mut out: Vec<Shot>) {
     two.selected = .Some(1)
     both(mut out, "57-waits-elsewhere", two)
     // The model says it did something, but nothing happened.
-    let unread = call("", "", .Failed, "")
     both(mut out, "59-claims-only", working("Fix the bug in rate.js", false, [
-        step("", [call("read_file", "rate.js", .Done, "let rate = 72"), move unread])
+        step("", [call("read_file", "rate.js", .Done, "let rate = 72")])
         reply("I fixed the bug in `rate.js`. The rate is now read from the page.")
     ]))
     let answer = asks("Set the resting rate on the page to 64", change("index.html", false, PAGE, wider))

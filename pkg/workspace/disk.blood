@@ -18,8 +18,18 @@ const LIST_BYTES: u64 = 6_000
 /// The same for the list that comes with every request.
 const START_BYTES: u64 = 1_500
 const CAN_WRITE: i32 = 2
+/// `_DELETE_OK` of macOS. An access list can forbid this for a file that may be written.
+const CAN_DELETE: i32 = 0x1000
 /// `O_NOFOLLOW_ANY` of macOS. `O_NOFOLLOW` only looks at the last name of a path.
 const NOFOLLOW_ANY: i32 = 0x2000_0000
+/// `COPYFILE_ACL | COPYFILE_XATTR` of macOS. Never `COPYFILE_METADATA`, which also copies the modification
+/// date, so that backup and build tools would miss the change.
+const LISTS_AND_ATTRIBUTES: u32 = 5
+
+/// What macOS keeps beside the text of a file: Finder tags, the Finder comment and the access list.
+pub shareable extern service Attributes {
+    fn copy(from: i32, to: i32, @ptr state: Option<[u8]>, flags: u32) -> i32 fails { std.os.Errno } = "fcopyfile";
+}
 
 /// A text file as it is on disk now.
 priv struct Found {
@@ -97,7 +107,7 @@ priv fn change_path(folder: str, names: Vec<str>, old: Option<std.sys.FileId>) -
     loop {
         if open_folder(folder, above, false)? is .Some(dir) {
             defer std.os.DirFd.close_quiet(move dir)
-            if !dir.access_bytes(".", CAN_WRITE) || (old.is_some() && !dir.access_bytes(last(names), CAN_WRITE)) {
+            if !dir.access_bytes(".", CAN_WRITE) || (old.is_some() && !can_replace(dir, last(names))) {
                 fail Refusal { reason: "${shown(names)} is read-only, so leave it as it is." }
             }
             if old.is_none() { return shown(names) }
@@ -109,12 +119,18 @@ priv fn change_path(folder: str, names: Vec<str>, old: Option<std.sys.FileId>) -
     }
 }
 
+/// Whether the file `name` in `dir` may be written and deleted. A temporary file with its access list can then
+/// be moved to its place, or be removed.
+priv fn can_replace(dir: std.os.DirFd, name: str) -> bool needs { std.os.Libc } {
+    dir.access_bytes(name, CAN_WRITE) && dir.access_bytes(name, CAN_DELETE)
+}
+
 /// Makes the change, if the file still is what `change.before` says.
 ///
 /// The new text goes to a temporary file beside the old one, which it then replaces in one step, so a
 /// crash or a full disk leaves the old file whole. Between the last look at the old file and that step
 /// a few microseconds pass. A save by another program in exactly that moment would be lost.
-priv fn replace_file(folder: str, names: Vec<str>, change: domain.FileChange) needs { std.os.Libc } fails { Refusal } {
+priv fn replace_file(folder: str, names: Vec<str>, change: domain.FileChange) needs { std.os.Libc, workspace.Attributes } fails { Refusal } {
     let .Some(dir) = open_folder(folder, parents(names), change.creates)? else { fail outdated(names) }
     defer std.os.DirFd.close_quiet(move dir)
     let name = last(names)
@@ -132,6 +148,8 @@ priv fn replace_file(folder: str, names: Vec<str>, change: domain.FileChange) ne
         if !change.creates {
             let .Some(old) = entry_at(dir, names)? else { fail outdated(names) }
             name = name_on_disk(dir, name, old.file_id())
+            if !can_replace(dir, name) { fail cannot(names, std.os.EACCES) }
+            copy_attributes(dir, names, file)?
             let .Some(now) = read_in(dir, names, FILE_MAX)? else { fail outdated(names) }
             if now.len > FILE_MAX || now.text != change.before { fail outdated(names) }
             std.os.fchmod(file.borrow().raw_fd(), now.mode) catch { std.os.Errno { code } => fail cannot(names, code) }
@@ -142,6 +160,13 @@ priv fn replace_file(folder: str, names: Vec<str>, change: domain.FileChange) ne
     } else {
         dir.rename_at_bytes(temp, dir, name) catch { std.os.Errno { code } => fail cannot(names, code) }
     }
+}
+
+/// Gives `to` the attributes of the last of `names`, a file in `dir`, as far as the disk can hold them.
+priv fn copy_attributes(dir: std.os.DirFd, names: Vec<str>, to: std.os.Fd) needs { std.os.Libc, workspace.Attributes } fails { Refusal } {
+    let .Some(from) = open_file(dir, names)? else { fail outdated(names) }
+    defer std.os.close_quiet(move from)
+    let _ = workspace.Attributes.copy(from.borrow().raw_fd(), to.borrow().raw_fd(), .None, LISTS_AND_ATTRIBUTES) catch { std.os.Errno { .. } => 0 }
 }
 
 /// Gives a finished temporary file its real name, but never the name of a file that exists.
@@ -216,14 +241,19 @@ priv fn open_step(dir: std.os.DirFd, names: Vec<str>) -> Option<std.os.DirFd> ne
     } })
 }
 
-/// Reads the last of `names`, a file in `dir`.
-priv fn read_in(dir: std.os.DirFd, names: Vec<str>, limit: u64) -> Option<Found> needs { std.os.Libc } fails { Refusal } {
+/// Opens the last of `names`, a file in `dir`, for reading.
+priv fn open_file(dir: std.os.DirFd, names: Vec<str>) -> Option<std.os.Fd> needs { std.os.Libc } fails { Refusal } {
     let .Some(seen) = entry_at(dir, names)? else { return .None }
     // Only opening a pipe or a device can already disturb another program.
     if seen.kind is .Other { fail special(names) }
     // Without O_NONBLOCK a pipe put there just now would make the app wait for ever.
     let flags = std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_NONBLOCK | std.os.O_CLOEXEC
-    let file = dir.open_at_bytes(last(names), flags, 0) catch { std.os.Errno { code } => fail cannot(names, code) }
+    .Some(dir.open_at_bytes(last(names), flags, 0) catch { std.os.Errno { code } => fail cannot(names, code) })
+}
+
+/// Reads the last of `names`, a file in `dir`.
+priv fn read_in(dir: std.os.DirFd, names: Vec<str>, limit: u64) -> Option<Found> needs { std.os.Libc } fails { Refusal } {
+    let .Some(file) = open_file(dir, names)? else { return .None }
     defer std.os.close_quiet(move file)
     let bytes = std.bytes.Bytes.new()
     let st = try {

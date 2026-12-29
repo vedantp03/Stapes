@@ -38,7 +38,7 @@ priv fn forbidden(base: str) -> str needs { std.sys.Fs } fails { std.sys.IoError
 }
 
 test "no path leads out of the project folder, into hidden files or through a link" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc, workspace.Attributes } {
         let t = std.test.TempDir.with_prefix("files")?
         defer std.test.TempDir.close_quiet(move t)
         let base = new_trap(t)?
@@ -83,7 +83,7 @@ priv fn assert_reason(path: str, reason: str, base: str) needs { std.test.Assert
 }
 
 test "a link swapped in between the question and the answer is not followed" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc, workspace.Attributes } {
         let t = std.test.TempDir.with_prefix("files")?
         defer std.test.TempDir.close_quiet(move t)
         let base = new_trap(t)?
@@ -113,7 +113,7 @@ test "a link swapped in between the question and the answer is not followed" {
 }
 
 test "a project folder that is swapped for a link is not used any more, and neither is one below a link" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc, workspace.Attributes } {
         let t = std.test.TempDir.with_prefix("files")?
         defer std.test.TempDir.close_quiet(move t)
         let base = std.path.join(t.path(), "base")
@@ -175,7 +175,7 @@ priv fn hostile_path(mut r: std.rand.Rng, base: str) -> str {
 }
 
 test "random hostile calls never read or write anything outside the project folder" (seed: u64) {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc, workspace.Attributes } {
         let t = std.test.TempDir.with_prefix("files")?
         defer std.test.TempDir.close_quiet(move t)
         let base = new_trap(t)?
@@ -228,7 +228,7 @@ priv fn keep_trading(path: str, link: str, stop: std.sync.Atomic<bool>) needs { 
 }
 
 test "a link swapped in at any moment during a call is not followed" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, workspace.Attributes, std.tasks.PoolTasks } {
         let t = std.test.TempDir.with_prefix("files")?
         defer std.test.TempDir.close_quiet(move t)
         let base = new_trap(t)?
