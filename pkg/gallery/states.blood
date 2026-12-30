@@ -1,0 +1,358 @@
+/// The states worth looking at, filled with believable and with nasty content.
+namespace gallery
+
+priv fn said(text: str) -> domain.ChatMessage { domain.ChatMessage { role: .User, text: text.clone() } }
+
+priv fn reply(text: str) -> domain.ChatMessage {
+    domain.ChatMessage { role: .Assistant, text: text.clone(), tokens: 182, first_token_ms: 214, total_ms: 4_920 }
+}
+
+priv fn chat(id: u64, title: str, move messages: Vec<domain.ChatMessage>) -> domain.Conversation {
+    domain.Conversation { id, title: title.clone(), updated_ms: id, messages: move messages }
+}
+
+priv fn model(name: str, arch: str, quant: str, size: u64, context: u64) -> domain.ModelInfo {
+    domain.ModelInfo { path: "/models/$name.gguf", name: name.clone(), arch: arch.clone(), quant: quant.clone(), size_bytes: size, context_len: context, support: .Ready }
+}
+
+priv fn refused(name: str, arch: str, size: u64, reason: str) -> domain.ModelInfo {
+    domain.ModelInfo { path: "/models/$name.gguf", name: name.clone(), arch: arch.clone(), quant: "Q4_K_M", size_bytes: size, context_len: 8192, support: .Unsupported { reason: reason.clone() } }
+}
+
+priv fn models() -> Vec<domain.ModelInfo> {
+    [
+        model("Qwen3 0.6B", "qwen3", "Q4_K_M", 396_705_472, 40960)
+        model("Llama 3.2 3B Instruct", "llama", "Q4_K_M", 2_019_377_696, 131072)
+        model("Qwen3 8B", "qwen3", "Q6_K", 6_725_899_104, 40960)
+        refused("Gemma 3 4B it", "gemma3", 2_489_757_856, "The engine can't run gemma3 models yet. It runs Llama and Qwen3.")
+        refused("Mistral Small 24B", "llama", 14_333_908_640, "Its weights are stored as Q5_K_M. The engine reads Q4_0, Q4_1, Q4_K, Q6_K, Q8_0, F16 and BF16, so look for one of those.")
+    ]
+}
+
+priv const CODE_REPLY: str = """
+    The slow part is reading the whole file into memory. Read it in **chunks** instead, and keep a running count:
+
+    ```python
+    from collections import Counter
+
+    def count_words(path: str, chunk_size: int = 1 << 20) -> Counter:
+        counts, tail = Counter(), ""
+        with open(path, encoding="utf-8") as f:
+            while chunk := f.read(chunk_size):
+                words = (tail + chunk).split()
+                tail = words.pop() if not chunk[-1].isspace() else ""
+                counts.update(words)
+        if tail:
+            counts[tail] += 1
+        return counts
+    ```
+
+    What changed:
+
+    - `chunk_size` caps memory at about 1 MB, however large the file is.
+    - `tail` carries a word that was cut in half over to the next chunk.
+    - `Counter.update` runs in C, so it is *much* faster than a loop.
+
+    On a 2 GB log this went from **48 seconds** to about **11 seconds** on my test data.
+    """
+
+priv const TABLE_REPLY: str = """
+    ## Which one to pick
+
+    For plain word counts, use the first. The other two only pay off on very large files.
+
+    | Approach | Memory | Speed | Good for |
+    |---|---|---|---|
+    | Chunks in Python | 1 MB | Fine | Most files |
+    | `mmap` | Low | Faster | One huge file |
+    | Rust with `rayon` | Low | Fastest | Many huge files, or a job you run every day |
+
+    1. Start with chunks.
+    2. Measure with `time python count.py`.
+    3. Move on only if it is still too slow.
+
+    > Counting is rarely the slow part. Reading usually is.
+    """
+
+priv fn long_chat() -> domain.Conversation {
+    chat(4, "Faster word counts in Python", [
+        said("My word count script takes 48 seconds on a 2 GB log. How do I make it faster?")
+        reply(CODE_REPLY)
+        said("Is it worth using mmap or Rust?")
+        reply(TABLE_REPLY)
+    ])
+}
+
+priv fn chats() -> Vec<domain.Conversation> {
+    [
+        long_chat()
+        chat(3, "Trip to Lisbon in spring", [said("Plan three days in Lisbon."), reply("Day one: Alfama and the castle.")])
+        chat(2, "Rewrite a cover letter so it sounds less formal and a bit shorter", [said("Make this shorter."), reply("Sure.")])
+        chat(1, "Why is the sky blue?", [said("Why is the sky blue?"), reply("Air scatters blue light more than red.")])
+    ]
+}
+
+/// Adds a chat at the top of the list, where the app puts the newest one.
+priv fn put_first(mut s: view.State, move c: domain.Conversation) {
+    let all: Vec<domain.Conversation> = [move c]
+    all.append_cloned(s.conversations)
+    s.conversations = move all
+}
+
+/// A running app with some history, showing a new chat.
+priv fn usual() -> view.State {
+    view.State { conversations: chats(), models: models(), model: .Some(0), engine: .Ready { port: 51734 } }
+}
+
+priv const REASONING: str = """
+    The user wants to know why bread rises. I should cover yeast, sugar and carbon dioxide.
+
+    I could also mention gluten, because the gas needs something to hold it in. Sourdough uses wild yeast and bacteria, but that may be more than they asked for. Keep it to a short answer with one example.
+
+    Temperature matters too: yeast is slow in the cold and dies at around 60 C. That explains the oven spring, when the gas expands quickly before the crust sets. I think two short paragraphs are enough, then offer to go deeper.
+    """
+
+priv fn streaming(text: str) -> view.State {
+    let s = usual()
+    let c = chat(9, "Why does bread rise?", [
+        said("Why does bread rise?")
+        domain.ChatMessage { role: .Assistant, text: text.clone(), reasoning: REASONING }
+    ])
+    put_first(mut s, move c)
+    s.selected = .Some(0)
+    s.replying = true
+    s.replying_in = 9
+    s.thinking = true
+    s
+}
+
+priv const NASTY: str = """
+    ### Mixed scripts and long things
+
+    A very long word: Donaudampfschifffahrtselektrizit\u{E4}tenhauptbetriebswerkbauunterbeamtengesellschaftsvorsitzendenstellvertreterin and then more text after it. A long address: https://example.com/a/really/long/path/that/never/ends/and/keeps/going/until/it/has/to/wrap/somewhere?with=a&query=string
+
+    \u{5E9}\u{5DC}\u{5D5}\u{5DD}! \u{5D6}\u{5D4}\u{5D5} \u{5DE}\u{5E9}\u{5E4}\u{5D8} \u{5D1}\u{5E2}\u{5D1}\u{5E8}\u{5D9}\u{5EA} \u{5E2}\u{5DD} \u{5DE}\u{5D9}\u{5DC}\u{5D4} \u{5D1}-English \u{5D1}\u{5D0}\u{5DE}\u{5E6}\u{5E2}, \u{5D5}\u{5E2}\u{5D5}\u{5D3} \u{5DB}\u{5DE}\u{5D4} \u{5DE}\u{5D9}\u{5DC}\u{5D9}\u{5DD} \u{5DB}\u{5D3}\u{5D9} \u{5E9}\u{5D4}\u{5E9}\u{5D5}\u{5E8}\u{5D4} \u{5EA}\u{5D9}\u{5E9}\u{5D1}\u{5E8} \u{5DC}\u{5E9}\u{5EA}\u{5D9}\u{5D9}\u{5DD} \u{5DC}\u{5E4}\u{5D7}\u{5D5}\u{5EA}.
+
+    \u{645}\u{631}\u{62D}\u{628}\u{627} \u{628}\u{627}\u{644}\u{639}\u{627}\u{644}\u{645}\u{60C} \u{647}\u{630}\u{627} \u{646}\u{635} \u{639}\u{631}\u{628}\u{64A} \u{642}\u{635}\u{64A}\u{631}.
+
+    \u{65E5}\u{672C}\u{8A9E}\u{306E}\u{6587}\u{7AE0}\u{306F}\u{5358}\u{8A9E}\u{306E}\u{9593}\u{306B}\u{7A7A}\u{767D}\u{304C}\u{306A}\u{3044}\u{306E}\u{3067}\u{3001}\u{3069}\u{3053}\u{3067}\u{3082}\u{6539}\u{884C}\u{3067}\u{304D}\u{308B}\u{5FC5}\u{8981}\u{304C}\u{3042}\u{308A}\u{307E}\u{3059}\u{3002}\u{305F}\u{3060}\u{3057}\u{3001}\u{53E5}\u{8AAD}\u{70B9}\u{306F}\u{884C}\u{982D}\u{306B}\u{6765}\u{3066}\u{306F}\u{3044}\u{3051}\u{307E}\u{305B}\u{3093}\u{3002}
+
+    Emoji: \u{1F469}\u{200D}\u{1F4BB} \u{1F44D}\u{1F3FD} \u{1F1F5}\u{1F1F9} \u{2764}\u{FE0F} \u{1F9D1}\u{200D}\u{1F680}, caf\u{E9}, na\u{EF}ve, \u{3B5}\u{3BB}\u{3BB}\u{3B7}\u{3BD}\u{3B9}\u{3BA}\u{3AC}, \u{440}\u{443}\u{441}\u{441}\u{43A}\u{438}\u{439}, \u{2211} x\u{B2} \u{2264} \u{221A}n
+
+    - First level with `inline_code_that_is_quite_long_and_wraps(maybe, or, not)` inside it
+      - Second level, long enough to wrap onto another line so the hanging indent can be checked properly here
+        1. Third level, **bold** and *slanted*
+        2. - [x] odd nesting
+    - [x] Done
+    - [ ] Not done
+
+    ```
+    no language, and one line that is much too long to fit in the panel without wrapping: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    ```
+    """
+
+priv fn stressed() -> view.State {
+    let s = usual()
+    let name = "Meta-Llama-3.1-Nemotron-Super-Extra-Long-Name-Instruct-Abliterated-Heretic-v2 70B"
+    let all: Vec<domain.ModelInfo> = [model(name, "llama", "Q4_K_M", 42_520_395_584, 131072)]
+    all.append_cloned(s.models)
+    s.models = move all
+    put_first(mut s, chat(7, "\u{5E9}\u{5DC}\u{5D5}\u{5DD} \u{5E2}\u{5D5}\u{5DC}\u{5DD}, \u{5D6}\u{5D4}\u{5D5} \u{5DB}\u{5D5}\u{5EA}\u{5E8}\u{5EA} \u{5D0}\u{5E8}\u{5D5}\u{5DB}\u{5D4} \u{5DE}\u{5D0}\u{5D5}\u{5D3}", [said("x")]))
+    put_first(mut s, chat(8, "Donaudampfschifffahrtsgesellschaftskapit\u{E4}nsm\u{FC}tze \u{1F469}\u{200D}\u{1F4BB}", [
+        said("\u{5DE}\u{5D4} \u{5E7}\u{5D5}\u{5E8}\u{5D4}? \u{1F44B}")
+        reply(NASTY)
+    ]))
+    s.model = .Some(0)
+    s.selected = .Some(0)
+    s
+}
+
+/// A reply of about 3,000 words.
+priv fn very_long_reply() -> str {
+    let out = ""
+    for i in 0..60u64 {
+        if i % 10 == 0 { out.push("## Part ${i / 10 + 1}\n\n") }
+        out.push("Paragraph ${i + 1}. The river had been rising since Tuesday, and by the time the letter arrived nobody in the village was still pretending that it would stop. They moved the sheep to the upper field, carried the **good chairs** upstairs, and left the rest to luck and to `sandbags`.\n\n")
+    }
+    out
+}
+
+pub fn shots() -> Vec<Shot> {
+    let out: Vec<Shot> = []
+    out.push(Shot { name: "01-no-models", state: view.State {} })
+    out.push(Shot { name: "02-new-chat", state: usual() })
+
+    let long = usual()
+    long.selected = .Some(0)
+    out.push(Shot { name: "03-conversation", state: long.clone(), h: 1300.0 })
+    out.push(Shot { name: "04-conversation-end", state: long.clone(), pointer: .Some((120.0, 108.0)) })
+    let up = long.clone()
+    up.scroll = .At { spot: view.Spot { chat: 4, message: 1 }, offset: 40.0 }
+    out.push(Shot { name: "05-scrolled-up", state: move up })
+
+    out.push(Shot { name: "06-thinking", state: streaming("") })
+    out.push(Shot { name: "07-streaming", state: streaming("Bread rises because **yeast** eats sugar in the dough and gives off carbon dioxide.\n\nThe gas is trapped by *gluten*, a stretchy net of protein. You can see it in three steps:\n\n1. Yeast wakes up in warm water.\n2. It feeds on sugar and **gives off g") })
+
+    let loading = usual()
+    loading.engine = .Starting
+    loading.selected = .Some(0)
+    loading.replying = true
+    loading.replying_in = 4
+    loading.conversations[0].messages.push(said("Thanks. Show me the Rust version."))
+    loading.conversations[0].messages.push(domain.ChatMessage { role: .Assistant, text: "" })
+    out.push(Shot { name: "08-engine-loading", state: move loading })
+
+    let failed = usual()
+    failed.engine = .Failed { message: "out of memory" }
+    failed.notice = "The engine stopped: not enough memory to load Qwen3 0.6B. Close some apps, or choose a smaller model."
+    failed.selected = .Some(0)
+    failed.composer.set("Can you show me the Rust version?")
+    out.push(Shot { name: "09-engine-failed", state: move failed })
+
+    let sheet = long.clone()
+    sheet.sheet = .Models
+    out.push(Shot { name: "10-models", state: sheet.clone() })
+    sheet.sheet = .Server
+    out.push(Shot { name: "11-server", state: move sheet })
+    out.push(Shot { name: "12-models-none", state: view.State { sheet: .Models } })
+
+    let confirm = long.clone()
+    confirm.confirm_delete = .Some(3)
+    out.push(Shot { name: "13-delete-confirm", state: move confirm })
+
+    out.push(Shot { name: "14-minimum-size", state: long.clone(), w: 760.0, h: 480.0 })
+    let small = stressed()
+    small.sheet = .Models
+    out.push(Shot { name: "15-minimum-models", state: move small, w: 760.0, h: 480.0 })
+
+    out.push(Shot { name: "16-stress", state: stressed(), h: 1250.0 })
+    out.push(Shot { name: "17-stress-minimum", state: stressed(), w: 760.0, h: 900.0 })
+
+    let essay = usual()
+    put_first(mut essay, chat(5, "A very long story", [said("Write 3,000 words about a flood."), reply(very_long_reply())]))
+    essay.selected = .Some(0)
+    out.push(Shot { name: "18-long-reply-end", state: essay.clone() })
+    essay.scroll = .At { spot: view.Spot { chat: 5, message: 1 }, offset: 4000.0 }
+    out.push(Shot { name: "19-long-reply-middle", state: move essay })
+
+    let open = usual()
+    let c = chat(9, "Why does bread rise?", [said("Why does bread rise?"), reply("Yeast turns sugar into **carbon dioxide**, and gluten traps the gas.")])
+    c.messages[1].reasoning = REASONING
+    put_first(mut open, move c)
+    open.selected = .Some(0)
+    out.push(Shot { name: "20-reasoning-closed", state: open.clone() })
+    open.open_reasoning = .Some(view.Spot { chat: 9, message: 1 })
+    out.push(Shot { name: "21-reasoning-open", state: move open })
+
+    let code = long.clone()
+    code.composer.set("Why does this print twice?\n\ndef count(path):\n\tfor line in open(path):\n\t\tprint(line)\n\treturn 0")
+    out.push(Shot { name: "22-composer-lines", state: code.clone(), writing: true })
+    code.composer.set(PASTED)
+    out.push(Shot { name: "23-composer-scrolls", state: code.clone(), writing: true })
+    out.push(Shot { name: "24-composer-minimum", state: code.clone(), w: 760.0, h: 480.0, writing: true })
+    code.composer.set("The first line is here.\n\nThis one is long enough to wrap in the composer, so the selection covers two lines on screen before it ends.\n\t\u{5E9}\u{5DC}\u{5D5}\u{5DD} \u{5E2}\u{5D5}\u{5DC}\u{5DD} \nLast line.")
+    code.composer.anchor = 10
+    code.composer.caret = 118
+    out.push(Shot { name: "25-composer-selection", state: move code, writing: true })
+
+    out.push(Shot { name: "26-wide-tables", state: one_reply("Compare these cities", "${wide_table(14, 2)}\n\n${wide_table(6, 2)}"), h: 1500.0 })
+    out.push(Shot { name: "27-wide-table-minimum", state: one_reply("Compare these cities", wide_table(14, 2)), w: 760.0, h: 480.0 })
+    out.push(Shot { name: "28-forty-columns", state: one_reply("All of it", wide_table(40, 1)), h: 1700.0 })
+    out.push(Shot { name: "29-lists-and-marks", state: one_reply("Lists", MARKS), h: 1450.0 })
+    out.push(Shot { name: "30-lists-and-marks-minimum", state: one_reply("Lists", MARKS), w: 760.0, h: 1500.0 })
+    let long_notice = usual()
+    long_notice.engine = .Stopped
+    long_notice.notice = "The engine stopped. ${"It printed a long message that explains very little, one part after another. ".repeat(24)}"
+    out.push(Shot { name: "31-long-notice", state: move long_notice, w: 760.0, h: 480.0 })
+    let busy = long.clone()
+    busy.composer.set("Thanks!")
+    out.push(Shot { name: "32-focus-chat", state: busy.clone(), tabs: 2 })
+    out.push(Shot { name: "33-focus-conversation", state: busy.clone(), tabs: 12 })
+    out.push(Shot { name: "34-focus-composer", state: busy.clone(), tabs: 15 })
+    out.push(Shot { name: "35-focus-send", state: busy.clone(), tabs: 17 })
+    out.push(Shot { name: "39-focus-hidden-bin", state: busy.clone(), tabs: 7 })
+    busy.sheet = .Models
+    out.push(Shot { name: "36-focus-model", state: busy.clone(), tabs: 4 })
+    busy.sheet = .None
+    out.push(Shot { name: "37-mouse-press", state: busy.clone(), pointer: .Some((996.0, 678.0)), pressed: true })
+    out.push(Shot { name: "38-mouse-press-chat", state: move busy, pointer: .Some((90.0, 74.0)), pressed: true })
+    folder_shots(mut out)
+    out
+}
+
+priv fn one_reply(asked: str, text: str) -> view.State {
+    let s = usual()
+    put_first(mut s, chat(6, asked, [said(asked), reply(text)]))
+    s.selected = .Some(0)
+    s.scroll = .At { spot: view.Spot { chat: 6, message: 0 }, offset: 0.0 }
+    s
+}
+
+/// A table of cities, `cols` columns wide.
+priv fn wide_table(cols: u64, rows: u64) -> str {
+    let names = ["City", "Country", "Population", "Area", "Founded", "Phone code", "Main language", "Time zone", "Airport", "Average rent", "Best season", "Metro lines", "River", "Known for"]
+    let first = ["Lisbon", "Portugal", "545,000", "100 km\u{B2}", "1147", "+351", "Portuguese", "WET", "Lisbon Airport", "1,200 euros", "Spring", "4", "Tagus", "Tiles, trams and custard tarts, and steep streets with a view of the water"]
+    let second = ["Kyoto", "Japan", "1,460,000", "828 km\u{B2}", "794", "+81", "Japanese", "JST", "Itami", "80,000 yen", "Autumn", "2", "Kamo", "Temples and gardens"]
+    let head = "|"
+    let rule = "|"
+    for c in 0..cols {
+        head.push(if c < 14 { " ${names[c]} |" } else { " Year ${2000 + c} |" })
+        rule.push("---|")
+    }
+    let out = "$head\n$rule"
+    for r in 0..rows {
+        out.push("\n|")
+        for c in 0..cols { out.push(if c >= 14 { " ${c * 37 % 100}% |" } else if r == 0 { " ${first[c]} |" } else { " ${second[c]} |" }) }
+    }
+    out
+}
+
+priv const PASTED: str = """
+    import sys
+    from collections import Counter
+
+    def count_words(path):
+        counts = Counter()
+        with open(path) as f:
+            for line in f:
+                counts.update(line.split())
+        return counts
+
+    for word, n in count_words(sys.argv[1]).most_common(10):
+        print(n, word)
+
+    Why is this slow on a 2 GB file?
+    """
+
+priv const MARKS: str = """
+    The price is ~~$50~~ $40, and ~~this **whole** part with `code` in it is long enough to wrap onto the next line, so the mark has to follow it there and stop~~ here it stops. \u{5E9}\u{5DC}\u{5D5}\u{5DD}
+
+    \u{5E9}\u{5DC}\u{5D5}\u{5DD} ~~\u{5E2}\u{5D5}\u{5DC}\u{5DD}~~ **\u{5D8}\u{5D5}\u{5D1}** \u{5DE}\u{5D0}\u{5D5}\u{5D3}
+
+    1\u{FE0F}\u{20E3} turn the proxy off, 2\u{FE0F}\u{20E3} restart the router and 3\u{FE0F}\u{20E3} wait. Press #\u{FE0F}\u{20E3} or *\u{FE0F}\u{20E3} to stop \u{2122}\u{FE0F} \u{2139}\u{FE0F} \u{2194}\u{FE0F} \u{00A9}\u{FE0F} there. 7\u{FE0F}\u{20E3}7\u{FE0F}\u{20E3} Next word.
+
+    8. Eight
+    9. Nine
+    10. Ten, with enough words after it to reach the end of the line and wrap, so the second line can be seen to start under the first one.
+        - Inside ten
+            1. Deeper
+    11. Eleven
+
+    Then the hundreds:
+
+    97. Ninety-seven
+    98. Ninety-eight
+    99. Ninety-nine
+    100. One hundred
+    101. One hundred and one
+
+         | Item | Price |
+         |---|---|
+         | Tea | $4 |
+         | Bread | $6 |
+
+    102. After the table
+
+    > 1999. A year in a quote
+    > 2000. The next one
+    """

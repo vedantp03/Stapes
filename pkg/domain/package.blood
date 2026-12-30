@@ -1,0 +1,5 @@
+/// Plain data shared by every Stapes package. No I/O, no UI.
+Package {
+    name: "domain"
+    caps: []
+}

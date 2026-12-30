@@ -1,0 +1,94 @@
+/// Requests to the engine, as the exact bytes to put on the socket.
+namespace wire
+
+pub struct ChatOptions {
+    pub max_tokens: u64
+    pub thinking: bool
+    /// Instructions that go before the conversation, or "".
+    pub system: str = ""
+    /// The tools the model may call, as a JSON list, or "".
+    pub tools: str = ""
+    /// How freely the model picks its words, in hundredths. The engine's own setting, 80, when `.None`.
+    pub temperature: Option<u64> = .None
+}
+
+/// A streaming chat request. Sends roles, text, and tool calls with their results. A model's old
+/// `reasoning` never goes back to it.
+pub fn chat_request(port: u16, messages: [domain.ChatMessage], options: wire.ChatOptions) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    body.push_str("{\"model\":\"local\",\"stream\":true,\"stream_options\":{\"include_usage\":true}")
+    body.push_str(",\"max_tokens\":${options.max_tokens}")
+    body.push_str(",\"chat_template_kwargs\":{\"enable_thinking\":${options.thinking}},\"messages\":[")
+    let first = true
+    if !options.system.is_empty() { push_message(mut body, mut first, "system", options.system) }
+    for m in messages {
+        push_message(mut body, mut first, role_name(m.role), m.text)
+        if m.calls.is_empty() { continue }
+        // Back over the brace that closed the message.
+        body.truncate(body.len() - 1)
+        push_calls(mut body, m.calls)
+        for call in m.calls {
+            push_message(mut body, mut first, "tool", call.result)
+            body.truncate(body.len() - 1)
+            body.push_str(",\"tool_call_id\":")
+            std.json.push_str(mut body, call.id)
+            body.push_byte('}')
+        }
+    }
+    body.push_byte(']')
+    if !options.tools.is_empty() { body.push_str(",\"tools\":${options.tools}") }
+    if options.temperature is .Some(t) { body.push_str(",\"temperature\":${t / 100}.${t % 100 / 10}${t % 10}") }
+    body.push_byte('}')
+
+    let request = head("POST /v1/chat/completions", port)
+    request.push_str("Content-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n")
+    request.push_bytes(body)
+    request
+}
+
+priv fn push_message(mut body: std.bytes.Bytes, mut first: bool, role: str, text: str) {
+    if !first { body.push_byte(',') }
+    first = false
+    body.push_str("{\"role\":\"$role\",\"content\":")
+    std.json.push_str(mut body, text)
+    body.push_byte('}')
+}
+
+/// The rest of an assistant message that made these calls. The engine takes nothing but JSON as arguments,
+/// so `{}` stands for what isn't.
+priv fn push_calls(mut body: std.bytes.Bytes, calls: [domain.ToolCall]) {
+    body.push_str(",\"tool_calls\":[")
+    for i in 0..calls.len() {
+        if i > 0 { body.push_byte(',') }
+        body.push_str("{\"id\":")
+        std.json.push_str(mut body, calls[i].id)
+        body.push_str(",\"type\":\"function\",\"function\":{\"name\":")
+        std.json.push_str(mut body, calls[i].name)
+        body.push_str(",\"arguments\":")
+        let readable = (try std.json.Value.parse(calls[i].arguments)) is .Ok(_)
+        std.json.push_str(mut body, if readable { calls[i].arguments } else { "{}" })
+        body.push_str("}}")
+    }
+    body.push_str("]}")
+}
+
+/// Asks whether the engine has loaded its model. A ready engine decodes to `Status { 200 }`, `Done`.
+pub fn health_request(port: u16) -> std.bytes.Bytes {
+    let request = head("GET /health", port)
+    request.push_str("\r\n")
+    request
+}
+
+/// The request line and the headers every request has, without the blank line that ends them.
+priv fn head(route: str, port: u16) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("$route HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n")
+    out
+}
+
+priv fn role_name(role: domain.Role) -> str {
+    match role {
+        .User => "user"
+        .Assistant => "assistant"
+    }
+}

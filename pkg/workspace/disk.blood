@@ -1,0 +1,365 @@
+/// The only file here that touches the project folder.
+///
+/// Every name is opened relative to the folder that holds it, which is itself held open, and with the
+/// flag that makes macOS stop at a link. The opening is the check, so there is no moment between the
+/// two in which a link could be swapped in, and macOS never gets a path to follow. The project folder's
+/// own path is opened in one go, with a flag that makes macOS stop at a link anywhere in it. The app keeps
+/// the folder's real path, so a link in it was put there after the user picked the folder.
+namespace workspace
+
+/// The most bytes `read_file` shows. About 2,500 tokens of a context of 8,192.
+const READ_MAX: u64 = 8_000
+/// The largest file that can be changed or made. The whole text before and after is kept with the chat.
+const FILE_MAX: u64 = 262_144
+/// How much `list_files` shows: about 1,500 tokens at most.
+const LIST_DEPTH: u64 = 3
+const LIST_NAMES: u64 = 200
+const LIST_BYTES: u64 = 6_000
+/// The same for the list that comes with every request.
+const START_BYTES: u64 = 1_500
+const CAN_WRITE: i32 = 2
+/// `_DELETE_OK` of macOS. An access list can forbid this for a file that may be written.
+const CAN_DELETE: i32 = 0x1000
+/// `O_NOFOLLOW_ANY` of macOS. `O_NOFOLLOW` only looks at the last name of a path.
+const NOFOLLOW_ANY: i32 = 0x2000_0000
+/// `COPYFILE_ACL | COPYFILE_XATTR` of macOS. Never `COPYFILE_METADATA`, which also copies the modification
+/// date, so that backup and build tools would miss the change.
+const LISTS_AND_ATTRIBUTES: u32 = 5
+
+/// What macOS keeps beside the text of a file: Finder tags, the Finder comment and the access list.
+pub shareable extern service Attributes {
+    fn copy(from: i32, to: i32, @ptr state: Option<[u8]>, flags: u32) -> i32 fails { std.os.Errno } = "fcopyfile";
+}
+
+/// A text file as it is on disk now.
+priv struct Found {
+    id: Option<std.sys.FileId>
+    text: str
+    /// Length of the whole file, which can be more than was read.
+    len: u64
+    mode: u32
+}
+
+/// The names below the folder at `names`, a few levels deep, outermost first when there are too many.
+priv fn list_below(folder: str, names: Vec<str>, most: u64) -> str needs { std.os.Libc } fails { Refusal } {
+    let found: Vec<str> = []
+    let bytes: u64 = 0
+    let level: Vec<Vec<str>> = [names.clone()]
+    let all = true
+    for depth in 0..LIST_DEPTH {
+        let deeper: Vec<Vec<str>> = []
+        for at in level {
+            if !all { break }
+            let entries = entries_in(folder, at) catch { e => if depth == 0 { fail e } else { [] } }
+            for e in entries {
+                let path = at.clone()
+                path.push(e.name.clone())
+                let line = if e.kind is .Dir { "${shown(path)}/" } else { shown(path) }
+                if found.len() == LIST_NAMES || bytes + line.len() > most {
+                    all = false
+                    break
+                }
+                bytes += line.len() + 1
+                found.push(move line)
+                if e.kind is .Dir { deeper.push(move path) }
+            }
+        }
+        level = move deeper
+    }
+    if found.is_empty() { return "There are no files here yet." }
+    found.sort()
+    if !all || !level.is_empty() {
+        found.push("[Not everything is shown. Call list_files with the path of a folder to see more of it.]")
+    }
+    std.text.join(found, "\n")
+}
+
+/// What the tools can use in one folder, sorted by name.
+priv fn entries_in(folder: str, names: Vec<str>) -> Vec<std.sys.DirEntry> needs { std.os.Libc } fails { Refusal } {
+    let .Some(dir) = open_folder(folder, names, false)? else { fail missing(names) }
+    defer std.os.DirFd.close_quiet(move dir)
+    let entries = dir.list_dir() catch { std.os.Errno { code } => fail cannot(names, code) }
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    entries.filter { e => match e.kind {
+        .File => name_problem(e.name).is_none()
+        .Dir => name_problem(e.name).is_none() && !is_heavy(e.name)
+        _ => false
+    } }
+}
+
+/// Whether a folder with this name usually holds thousands of files that nobody wrote by hand.
+priv fn is_heavy(name: str) -> bool {
+    std.text.ascii_lower_str(name) is "node_modules" | "bower_components" | "__pycache__" | "venv" | "env" | "virtualenv"
+        | "build" | "dist" | "out" | "target" | "deriveddata" | "pods"
+}
+
+/// The file at `names`, up to `limit` bytes of it, or `.None` when there is no such file.
+priv fn find_file(folder: str, names: Vec<str>, limit: u64) -> Option<Found> needs { std.os.Libc } fails { Refusal } {
+    let .Some(dir) = open_folder(folder, parents(names), false)? else { return .None }
+    defer std.os.DirFd.close_quiet(move dir)
+    read_in(dir, names, limit)?
+}
+
+/// The path to show the user for a change at `names`, where `old` is the file there now, if any.
+/// Fails when `apply` couldn't make the change, so that the user isn't asked for nothing.
+priv fn change_path(folder: str, names: Vec<str>, old: Option<std.sys.FileId>) -> str needs { std.os.Libc } fails { Refusal } {
+    let above = parents(names)
+    loop {
+        if open_folder(folder, above, false)? is .Some(dir) {
+            defer std.os.DirFd.close_quiet(move dir)
+            if !dir.access_bytes(".", CAN_WRITE) || (old.is_some() && !can_replace(dir, last(names))) {
+                fail Refusal { reason: "${shown(names)} is read-only, so leave it as it is." }
+            }
+            if old.is_none() { return shown(names) }
+            above.push(name_on_disk(dir, last(names), old))
+            return shown(above)
+        }
+        // This folder doesn't exist yet. `apply` will make it in the one above.
+        above.truncate(above.len() - 1)
+    }
+}
+
+/// Whether the file `name` in `dir` may be written and deleted. A temporary file with its access list can then
+/// be moved to its place, or be removed.
+priv fn can_replace(dir: std.os.DirFd, name: str) -> bool needs { std.os.Libc } {
+    dir.access_bytes(name, CAN_WRITE) && dir.access_bytes(name, CAN_DELETE)
+}
+
+/// Makes the change, if the file still is what `change.before` says.
+///
+/// The new text goes to a temporary file beside the old one, which it then replaces in one step, so a
+/// crash or a full disk leaves the old file whole. Between the last look at the old file and that step
+/// a few microseconds pass. A save by another program in exactly that moment would be lost.
+priv fn replace_file(folder: str, names: Vec<str>, change: domain.FileChange) needs { std.os.Libc, workspace.Attributes } fails { Refusal } {
+    let .Some(dir) = open_folder(folder, parents(names), change.creates)? else { fail outdated(names) }
+    defer std.os.DirFd.close_quiet(move dir)
+    let name = last(names)
+    if change.creates { check_free(dir, names)? }
+
+    // Private until it has the permissions of the file it replaces.
+    let (temp, file) = create_temp(dir, names, if change.creates { 0o666 } else { 0o600 })?
+    errdefer dir.unlink_at_bytes(temp, 0) ?? ()
+    {
+        defer std.os.close_quiet(move file)
+        try {
+            std.os.write_all(file, change.after)?
+            std.os.sync_as(file, .Ordered)?
+        } catch { std.os.Errno { code } => fail cannot(names, code) }
+        if !change.creates {
+            let .Some(old) = entry_at(dir, names)? else { fail outdated(names) }
+            name = name_on_disk(dir, name, old.file_id())
+            if !can_replace(dir, name) { fail cannot(names, std.os.EACCES) }
+            copy_attributes(dir, names, file)?
+            let .Some(now) = read_in(dir, names, FILE_MAX)? else { fail outdated(names) }
+            if now.len > FILE_MAX || now.text != change.before { fail outdated(names) }
+            std.os.fchmod(file.borrow().raw_fd(), now.mode) catch { std.os.Errno { code } => fail cannot(names, code) }
+        }
+    }
+    if change.creates {
+        publish_new(dir, temp, names)?
+    } else {
+        dir.rename_at_bytes(temp, dir, name) catch { std.os.Errno { code } => fail cannot(names, code) }
+    }
+}
+
+/// Gives `to` the attributes of the last of `names`, a file in `dir`, as far as the disk can hold them.
+priv fn copy_attributes(dir: std.os.DirFd, names: Vec<str>, to: std.os.Fd) needs { std.os.Libc, workspace.Attributes } fails { Refusal } {
+    let .Some(from) = open_file(dir, names)? else { fail outdated(names) }
+    defer std.os.close_quiet(move from)
+    let _ = workspace.Attributes.copy(from.borrow().raw_fd(), to.borrow().raw_fd(), .None, LISTS_AND_ATTRIBUTES) catch { std.os.Errno { .. } => 0 }
+}
+
+/// Gives a finished temporary file its real name, but never the name of a file that exists.
+priv fn publish_new(dir: std.os.DirFd, temp: str, names: Vec<str>) needs { std.os.Libc } fails { Refusal } {
+    let linked = try dir.link_at_bytes(temp, dir, last(names), 0)
+    match linked {
+        .Ok(_) => dir.unlink_at_bytes(temp, 0) ?? ()
+        .Err(e) => {
+            if e.code == std.os.EEXIST { fail outdated(names) }
+            // Some disks, such as USB sticks for Windows, have no hard links.
+            check_free(dir, names)?
+            dir.rename_at_bytes(temp, dir, last(names)) catch { std.os.Errno { code } => fail cannot(names, code) }
+        }
+    }
+}
+
+priv fn create_temp(dir: std.os.DirFd, names: Vec<str>, mode: u32) -> (str, std.os.Fd) needs { std.os.Libc } fails { Refusal } {
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow() | std.os.O_CLOEXEC
+    loop (n: u64 = 0) {
+        let name = ".stapes-${std.os.current_pid()}-$n.tmp"
+        let made = try dir.open_at_bytes(name, flags, mode)
+        match move made {
+            .Ok(file) => return (name, move file)
+            // Left behind by a crash.
+            .Err(e) => if e.code != std.os.EEXIST || n == 100 { fail cannot(names, e.code) }
+        }
+        continue(n + 1)
+    }
+}
+
+/// Opens a project folder. Fails with `ELOOP` when its path goes through a link.
+priv fn open_root(path: str) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.open_bytes(path, std.os.O_RDONLY | std.os.o_directory() | NOFOLLOW_ANY | std.os.O_CLOEXEC, 0)?
+    std.os.DirFd.from_raw(std.os.into_raw(move fd))
+}
+
+/// Opens the folder at `names`, one step at a time. `.None` when a folder on the way doesn't exist,
+/// unless `make` asks to make it.
+priv fn open_folder(root: str, names: Vec<str>, make: bool) -> Option<std.os.DirFd> needs { std.os.Libc } fails { Refusal } {
+    if !root.starts_with("/") { fail Refusal { reason: "No project folder is open, so tell the user to choose one." } }
+    let dir = open_root(root) catch { std.os.Errno { code } => fail Refusal { reason: if code == std.os.ELOOP {
+        "The path of the project folder now goes through a link, so tell the user to start a new chat and choose the folder again."
+    } else {
+        "The project folder can't be opened, so tell the user to check that it is still there."
+    } } }
+    errdefer std.os.DirFd.close_quiet(move dir)
+    for i in 0..names.len() {
+        let .Some(next) = step_into(dir, names.slice(0, i + 1), make)? else {
+            std.os.DirFd.close_quiet(move dir)
+            return .None
+        }
+        let above = std.mem.replace(mut dir, move next)
+        std.os.DirFd.close_quiet(move above)
+    }
+    .Some(move dir)
+}
+
+/// Opens the last of `names`, a folder in `dir`.
+priv fn step_into(dir: std.os.DirFd, names: Vec<str>, make: bool) -> Option<std.os.DirFd> needs { std.os.Libc } fails { Refusal } {
+    if open_step(dir, names)? is .Some(next) { return .Some(move next) }
+    if !make { return .None }
+    dir.mkdir_at_bytes(last(names), 0o777) catch { std.os.Errno { code } => if code != std.os.EEXIST { fail cannot(names, code) } }
+    open_step(dir, names)?
+}
+
+priv fn open_step(dir: std.os.DirFd, names: Vec<str>) -> Option<std.os.DirFd> needs { std.os.Libc } fails { Refusal } {
+    .Some(dir.open_dir_at_nofollow_bytes(last(names)) catch { std.os.Errno { code } => {
+        if code == std.os.ENOENT { return .None }
+        if code != std.os.ENOTDIR { fail cannot(names, code) }
+        if entry_at(dir, names)? is .Some(st) && st.kind is .Symlink { fail cannot(names, std.os.ELOOP) }
+        fail Refusal { reason: "${shown(names)} is a file and not a folder, so use another path." }
+    } })
+}
+
+/// Opens the last of `names`, a file in `dir`, for reading.
+priv fn open_file(dir: std.os.DirFd, names: Vec<str>) -> Option<std.os.Fd> needs { std.os.Libc } fails { Refusal } {
+    let .Some(seen) = entry_at(dir, names)? else { return .None }
+    // Only opening a pipe or a device can already disturb another program.
+    if seen.kind is .Other { fail special(names) }
+    // Without O_NONBLOCK a pipe put there just now would make the app wait for ever.
+    let flags = std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_NONBLOCK | std.os.O_CLOEXEC
+    .Some(dir.open_at_bytes(last(names), flags, 0) catch { std.os.Errno { code } => fail cannot(names, code) })
+}
+
+/// Reads the last of `names`, a file in `dir`.
+priv fn read_in(dir: std.os.DirFd, names: Vec<str>, limit: u64) -> Option<Found> needs { std.os.Libc } fails { Refusal } {
+    let .Some(file) = open_file(dir, names)? else { return .None }
+    defer std.os.close_quiet(move file)
+    let bytes = std.bytes.Bytes.new()
+    let st = try {
+        let st = std.sys.stat_meta(file.fstat()?)
+        check_plain(st, names)?
+        while bytes.len() < limit && bytes.read_from_fd_upto(file, limit - bytes.len())? > 0 {}
+        st
+    } catch {
+        std.os.Errno { code } => fail cannot(names, code)
+        _ => ?
+    }
+    .Some(Found {
+        id: st.file_id()
+        text: as_text(move bytes, st.len > limit, names)?
+        len: st.len
+        mode: st.mode.to_u32() & 0o777
+    })
+}
+
+/// The bytes as text. When they were `cut` from a longer file, half a character at the end is dropped.
+priv fn as_text(move bytes: std.bytes.Bytes, cut: bool, names: Vec<str>) -> str fails { Refusal } {
+    if cut && (try std.bytes.validate_utf8(bytes)) is .Err(bad) && bad.at == bytes.len() {
+        let end = bytes.len() - 1
+        while end > 0 && bytes.byte(end) & 0xc0 == 0x80 { end -= 1 }
+        bytes.truncate(end)
+    }
+    let text = bytes.to_str() catch { Malformed { .. } => fail not_text(names) }
+    if text.contains("\0") { fail not_text(names) }
+    text
+}
+
+/// How the disk spells the name of the file `id`. A Mac also opens "readme.md" when the file is
+/// "README.md", and it treats two ways to write an accent as one. Without this, a change would
+/// rename the file.
+priv fn name_on_disk(dir: std.os.DirFd, name: str, id: Option<std.sys.FileId>) -> str needs { std.os.Libc } {
+    // Opened again, because a listing goes on where the last one with the same handle stopped.
+    let fresh = dir.open_dir_at_nofollow_bytes(".") catch { std.os.Errno { .. } => return name.clone() }
+    defer std.os.DirFd.close_quiet(move fresh)
+    let entries = fresh.list_dir() ?? []
+    if entries.any({ e => e.name == name }) { return name.clone() }
+    for e in entries {
+        let st = dir.fstatat_bytes(e.name, std.os.AT_SYMLINK_NOFOLLOW) catch { std.os.Errno { .. } => continue }
+        if std.sys.stat_meta(st).file_id() == id { return e.name.clone() }
+    }
+    name.clone()
+}
+
+/// What the last of `names` is, or `.None` when there is nothing. A link is seen as a link.
+priv fn entry_at(dir: std.os.DirFd, names: Vec<str>) -> Option<std.sys.Stat> needs { std.os.Libc } fails { Refusal } {
+    let st = dir.fstatat_bytes(last(names), std.os.AT_SYMLINK_NOFOLLOW) catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { return .None }
+            fail cannot(names, code)
+        }
+    }
+    .Some(std.sys.stat_meta(st))
+}
+
+/// Checks that nothing has the name of a file that is to be made.
+priv fn check_free(dir: std.os.DirFd, names: Vec<str>) needs { std.os.Libc } fails { Refusal } {
+    let .Some(st) = entry_at(dir, names)? else { return }
+    fail if st.kind is .Symlink { cannot(names, std.os.ELOOP) } else { outdated(names) }
+}
+
+/// Refuses everything but an ordinary file that has only this one name. A second name (a hard link)
+/// may well be outside the project folder.
+priv fn check_plain(st: std.sys.Stat, names: Vec<str>) fails { Refusal } {
+    match st.kind {
+        .File => if st.nlink > 1 { fail cannot(names, std.os.ELOOP) }
+        .Dir => fail Refusal { reason: "${shown(names)} is a folder, so give the path of a file, or use list_files." }
+        _ => fail special(names)
+    }
+}
+
+priv fn cannot(names: Vec<str>, code: i32) -> Refusal {
+    let path = shown(names)
+    if code == std.os.ENOENT { return missing(names) }
+    Refusal { reason: if code == std.os.ELOOP {
+        "$path is a link, and links are off limits, so use the real files in the project folder."
+    } else if code == std.os.EACCES || code == std.os.EPERM || code == std.os.EROFS {
+        "The permissions of $path don't allow that, so leave it as it is."
+    } else if code == std.os.ENOSPC {
+        "The disk is full, so tell the user to make room."
+    } else {
+        "$path can't be used right now, so tell the user."
+    } }
+}
+
+priv fn missing(names: Vec<str>) -> Refusal {
+    Refusal { reason: "There is no ${shown(names)}, so call list_files to see what there is." }
+}
+
+priv fn outdated(names: Vec<str>) -> Refusal {
+    Refusal { reason: "${shown(names)} has changed in the meantime, so read it again and then make the change again." }
+}
+
+priv fn special(names: Vec<str>) -> Refusal {
+    Refusal { reason: "${shown(names)} is not an ordinary file, so leave it alone." }
+}
+
+priv fn not_text(names: Vec<str>) -> Refusal {
+    Refusal { reason: "${shown(names)} is not a text file, so leave it alone." }
+}
+
+priv fn shown(names: Vec<str>) -> str { std.text.join(names, "/") }
+
+priv fn last(names: Vec<str>) -> str { names[names.len() - 1].clone() }
+
+priv fn parents(names: Vec<str>) -> Vec<str> { names.slice(0, names.len() - 1) }

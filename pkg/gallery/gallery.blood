@@ -1,0 +1,69 @@
+/// Renders named states of the window to PNG files, off screen.
+/// Usage: `blood run gallery.main -- OUT_FOLDER [NAME]`.
+namespace gallery
+
+/// One picture: a file name, the state it shows and the window's size.
+priv struct Shot {
+    name: str
+    state: view.State
+    w: f32 = 1080.0
+    h: f32 = 720.0
+    /// Where the pointer rests, to show hover states.
+    pointer: Option<(f32, f32)> = .None
+    /// Puts the cursor in the composer.
+    writing: bool = false
+    /// Times Tab is pressed, to show where the keyboard is.
+    tabs: u64 = 0
+    /// Holds the mouse button down where the pointer rests.
+    pressed: bool = false
+}
+
+/// Only what the keyboard is on shows in a picture.
+priv fn keep(mut s: view.State, move m: view.Msg, move cmds: ui.Cmds<view.Msg>) -> ui.Cmds<view.Msg> {
+    match move m {
+        .Composer { change } => s.composer.apply_change(change)
+        _ => ()
+    }
+    cmds
+}
+
+/// Draws until the picture settles, then writes it. False when there is no graphics device.
+priv fn shoot(shot: Shot, path: str) -> bool needs { ui.WindowHost } {
+    let sh = ui.Window.open(shot.w, shot.h, "Stapes", .Dark, .Headless { scale: .Retina2x })
+    if !sh.is_open() { return false }
+    defer { sh.close() }
+    let scene = ui.Scene.open<view.Msg>(256, shot.w, shot.h)
+    let s = shot.state.clone()
+    for i in 0..5u64 {
+        if i == 2 && shot.pointer is .Some(at) { scene.input_with(mut s, .Move { x: at.0, y: at.1 }, view.draw, keep) }
+        if i == 3 && shot.pressed && shot.pointer is .Some(at) { scene.input_with(mut s, .Down { x: at.0, y: at.1 }, view.draw, keep) }
+        if i == 2 && shot.writing { scene.input_with(mut s, .Focus { id: view.composer_id() }, view.draw, keep) }
+        if i == 2 {
+            for _t in 0..shot.tabs {
+                scene.input_with(mut s, .Key { key: .Tab }, view.draw, keep)
+                scene.invalidate()
+                let _ = scene.step_host_with(s, mut sh, view.draw)
+            }
+        }
+        let kind = scene.step_host_with(s, mut sh, view.draw)
+        if !(kind is ui.engine.FrameKind.Idle) { let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame()) }
+        scene.invalidate()
+    }
+    sh.screenshot(path)
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let dir = args.get_cloned(0) ?? "out"
+    let only = args.get_cloned(1) ?? ""
+    let failed: u64 = 0
+    provide { ui.WindowHost } {
+        for shot in gallery.shots() {
+            if !only.is_empty() && shot.name != only { continue }
+            let ok = shoot(shot, std.path.join(dir, "${shot.name}.png"))
+            std.sys.Stdio.eprintln("${shot.name}: ${if ok { "ok" } else { "failed" }}")
+            if !ok { failed += 1 }
+        }
+    }
+    if failed == 0 { 0 } else { 1 }
+}

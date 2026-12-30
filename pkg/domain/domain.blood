@@ -1,0 +1,119 @@
+/// Shared data types for Stapes. This file is the contract between packages. `docs/ARCHITECTURE.md` says
+/// which of them may depend on which.
+namespace domain
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Role { User, Assistant }
+
+/// A change to one file, worked out before anything is written so that the user can look at it.
+@derive(Eq, Show, std.Json)
+pub struct FileChange {
+    /// Path inside the project folder, such as "src/main.py".
+    pub path: str
+    /// True when the file doesn't exist yet. `before` is then empty.
+    pub creates: bool = false
+    pub before: str = ""
+    pub after: str = ""
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum CallState {
+    /// Not looked at yet.
+    Pending
+    /// Waits for the user to allow `change`.
+    Asking
+    Done
+    /// The user said no, or stopped the reply.
+    Refused
+    Failed
+}
+
+/// Something the model asked to do in the project folder.
+@derive(Eq, Show, std.Json)
+pub struct ToolCall {
+    /// The engine's name for this call, or one that Stapes made up when there was none.
+    pub id: str
+    /// Such as "read_file". Comes from the model, so it can be anything.
+    pub name: str
+    /// JSON from the model, not checked.
+    pub arguments: str
+    pub state: domain.CallState = .Pending
+    /// What the model is told about it.
+    pub result: str = ""
+    pub change: Option<domain.FileChange> = .None
+}
+
+/// One turn in a conversation. `reasoning` holds a model's thinking text, kept apart from `text`.
+@derive(Eq, Show, std.Json)
+pub struct ChatMessage {
+    pub role: domain.Role
+    pub text: str
+    pub reasoning: str = ""
+    /// Reply tokens and wall time, used for the tokens-per-second label. Zero on user turns.
+    pub tokens: u64 = 0u64
+    pub first_token_ms: u64 = 0u64
+    pub total_ms: u64 = 0u64
+    /// True when the user pressed Stop, so the text is incomplete.
+    pub stopped: bool = false
+    /// What the model asked to do after this text. Only on assistant turns, and only with a folder.
+    pub calls: Vec<domain.ToolCall> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Conversation {
+    /// Creation time in Unix milliseconds. Also the file name on disk.
+    pub id: u64
+    pub title: str
+    pub updated_ms: u64
+    pub model_path: str = ""
+    /// The project folder the model may work in, or "" for a plain chat. Never changes once a chat has begun.
+    pub folder: str = ""
+    pub messages: Vec<domain.ChatMessage> = []
+}
+
+/// Whether the engine can load a model file, and why not when it can't.
+@derive(Eq, Show)
+pub enum Support {
+    Ready
+    Unsupported { reason: str }
+}
+
+@derive(Eq, Show)
+pub struct ModelInfo {
+    pub path: str
+    /// Human name, such as "Qwen3 0.6B".
+    pub name: str
+    /// GGUF `general.architecture`, such as "qwen3".
+    pub arch: str
+    /// Weight format label, such as "Q4_K_M".
+    pub quant: str
+    pub size_bytes: u64
+    pub context_len: u64
+    pub support: domain.Support
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Settings {
+    pub extra_model_dirs: Vec<str> = []
+    pub last_model_path: str = ""
+    pub context_tokens: u64 = 8192u64
+    pub max_reply_tokens: u64 = 1024u64
+    pub thinking: bool = false
+}
+
+@derive(Eq, Show)
+pub enum EngineStatus {
+    Stopped
+    Starting
+    Ready { port: u16 }
+    Failed { message: str }
+}
+
+/// Reply speed in tenths of a token per second, or 0 when there is nothing to measure.
+/// The first token is prompt processing, so only the tokens after it count. The engine sends a tool call
+/// only once it is whole, which hides when its first token came, so a turn with calls has no speed.
+pub fn ChatMessage.tokens_per_sec_x10(m: domain.ChatMessage) -> u64 {
+    if !m.calls.is_empty() { return 0u64 }
+    if m.tokens < 2u64 || m.total_ms <= m.first_token_ms { return 0u64 }
+    (m.tokens - 1u64) * 10000u64 / (m.total_ms - m.first_token_ms)
+}

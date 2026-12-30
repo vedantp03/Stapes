@@ -1,0 +1,203 @@
+/// The comparison the user decides by: it must be complete, and nothing in it may pass for something else.
+namespace view
+
+/// The comparison as text: "-" and "+" before lines that go and come, and a space before kept ones.
+priv fn diff_text(before: str, after: str) -> str {
+    let d = compare(before, after)
+    let out = ""
+    if d.head > 0 { out.push("(${count_lines(after, 0, d.head)})\n") }
+    for l in d.lines {
+        out.push(match l.side { .Same => " ", .Gone => "-", .New => "+" })
+        out.push(if l.side is .Gone { before[l.from..l.to] } else { after[l.from..l.to] })
+    }
+    if d.tail < after.len() { out.push("(${count_lines(after, d.tail, after.len())})") }
+    out
+}
+
+/// Both texts put together again from the comparison alone, with what it says it left out.
+priv fn rebuilt(before: str, after: str) -> (str, str) {
+    let d = compare(before, after)
+    let old = after[0..d.head].clone()
+    let new = after[0..d.head].clone()
+    for l in d.lines {
+        if l.side is .Gone { old.push(before[l.from..l.to]) } else { new.push(after[l.from..l.to]) }
+        if l.side is .Same { old.push(after[l.from..l.to]) }
+    }
+    old.push(after[d.tail..after.len()])
+    new.push(after[d.tail..after.len()])
+    (old, new)
+}
+
+test "a change shows its lines with three around them, and counts the rest" {
+    let before = "1\n2\n3\n4\n5\n6\n7\n8\n9\n"
+    assert diff_text(before, before.replace("5", "five")) == "(1)\n 2\n 3\n 4\n-5\n+five\n 6\n 7\n 8\n(1)"
+    assert diff_text(before, "0\n$before") == "+0\n 1\n 2\n 3\n(6)"
+    assert diff_text(before, before.replace("9\n", "")) == "(5)\n 6\n 7\n 8\n-9\n"
+}
+
+test "new, emptied and unchanged files" {
+    assert diff_text("", "a\nb\n") == "+a\n+b\n"
+    assert diff_text("a\nb\n", "") == "-a\n-b\n"
+    assert diff_text("", "") == ""
+    let same = compare("a\nb\n", "a\nb\n")
+    assert same.added == 0 && same.removed == 0
+}
+
+test "a line break added or taken away at the end is a change" {
+    assert diff_text("a\nb", "a\nb\n") == " a\n-b+b\n"
+    assert diff_text("a\nb\n", "a\nb") == " a\n-b\n+b"
+    assert diff_text("a\r\nb\r\n", "a\nb\n") == "-a\r\n-b\r\n+a\n+b\n"
+}
+
+test "lines that moved or repeat are paired in order" {
+    assert diff_text("a\nx\nb\nx\nc\n", "a\nx\nc\n") == " a\n-x\n-b\n x\n c\n" || diff_text("a\nx\nb\nx\nc\n", "a\nx\nc\n") == " a\n x\n-b\n-x\n c\n"
+    let d = compare("a\nb\nc\n", "c\na\nb\n")
+    assert d.added == 1 && d.removed == 1
+}
+
+test "both files can always be put together again from the comparison" (seed: u64) {
+    let next = seed * 7919 + 17
+    for _round in 0..60u64 {
+        let texts = ["", ""]
+        for t in 0..2u64 {
+            next = std.hash.mix64(next)
+            let lines = next % 30
+            for _l in 0..lines {
+                next = std.hash.mix64(next)
+                texts[t].push(["a", "b", "", " ", "\u{E9}", "long line", "\t}"][next % 7])
+                if next % 11 != 0 { texts[t].push("\n") }
+            }
+        }
+        let (old, new) = rebuilt(texts[0], texts[1])
+        assert old == texts[0] && new == texts[1]
+    }
+}
+
+test "long texts are put together again too, when they are split at lines that occur once" (seed: u64) {
+    let (before, after) = ("", "")
+    let next = seed + 5
+    for i in 0..900u64 {
+        next = std.hash.mix64(next)
+        let line = if next % 3 == 0 { "}\n" } else { "line $i\n" }
+        if next % 5 != 0 { before.push(line) }
+        if next % 7 != 0 { after.push(line) }
+        if next % 13 == 0 { after.push("new $next\n") }
+    }
+    let (old, new) = rebuilt(before, after)
+    assert old == before && new == after
+    let d = compare(before, after)
+    // What stayed is found, and not reported as replaced.
+    assert d.added < 450 && d.removed < 450
+}
+
+priv fn learned(text: str) -> Widths {
+    let w = flat()
+    let i: u64 = 0
+    while i < text.len() {
+        let (c, len) = ui.utf8_scalar(text, i, text.len())
+        if c >= 0x80 && !is_wide(c) && !is_emoji(c) && find_other(w, c) is .None { w.other.push((c, 8.0, 8.0)) }
+        i += len
+    }
+    w
+}
+priv fn name_of(text: str, face: Face) -> Revealed { reveal_name(learned(text), text, face) }
+priv fn line_of(text: str, marks_from: u64, arrows: bool) -> Revealed { reveal_line(learned(text), text, marks_from, arrows) }
+
+/// The text as drawn, with codes in brackets and the marks for spaces and tabs as they are.
+priv fn drawn(r: Revealed) -> str {
+    let out = ""
+    for s in r.rich.spans {
+        let t: view str = r.rich.text[s.from..s.to]
+        if s.face is .Hidden { out.push("[$t]") } else { out.push(t) }
+    }
+    out
+}
+
+test "characters that can't be seen, or turn text around, show as codes" {
+    assert drawn(name_of("notes\u{202E}txt.exe", .Code)) == "notes[U+202E]txt.exe"
+    assert drawn(name_of("a\nb\t\u{7F}\u{0}", .Code)) == "a[U+000A]b[U+0009][U+007F][U+0000]"
+    assert drawn(name_of(" a  b ", .Code)) == "[U+0020]a [U+0020]b[U+0020]"
+    assert drawn(name_of("a b.txt", .Code)) == "a b.txt" && !name_of("a b.txt", .Code).coded
+    for c in ["\u{200B}", "\u{200D}", "\u{2066}", "\u{FEFF}", "\u{AD}", "\u{A0}", "\u{3164}", "\u{2800}", "\u{E0041}", "\u{FE0F}", "\u{85}", "\u{E000}", "\u{2028}", "\u{1D173}"] {
+        assert line_of("x${c}y", 99, false).coded && name_of("x${c}y", .Code).coded
+    }
+    assert drawn(line_of("\u{E0041}", 99, false)) == "[U+E0041]"
+    assert drawn(line_of("x\r", 99, false)) == "x[U+000D]"
+    for plain in ["caf\u{E9}", "\u{5E9}\u{5DC}\u{5D5}\u{5DD}", "\u{4E2D}\u{6587}", "\u{1F600}", "e\u{301}"] {
+        assert drawn(line_of(plain, 99, false)) == plain && !line_of(plain, 99, false).coded
+    }
+}
+
+test "right-to-left words can't turn around the code between them" {
+    let (alef, bet) = ("\u{5D0}\u{5D1}", "\u{5D2}\u{5D3}")
+    let r = line_of("x = \"$alef $bet\" == 5 + \"$bet\"", 99, false).rich
+    let parts: Vec<str> = []
+    for s in r.spans { parts.push(r.text[s.from..s.to].clone()) }
+    assert parts == ["x = \"", "$alef $bet", "\" == 5 + \"", bet.clone(), "\""]
+}
+
+test "a character of unknown width shows as its code, because it could be cut off" {
+    assert drawn(reveal_line(flat(), "a\u{3B1}", 99, false)) == "a[U+03B1]"
+}
+
+test "marks piled on one letter can't grow over the lines around it" {
+    let pile = "a${"\u{301}".repeat(40)}b"
+    let r = line_of(pile, 99, false)
+    assert r.coded && drawn(r).contains("[U+0301]") && drawn(r).ends_with("b")
+}
+
+test "spaces and tabs can be made visible" {
+    assert drawn(line_of("\tif x:  ", 6, true)) == "\u{2192}   if x:\u{00B7}\u{00B7}"
+    assert drawn(line_of("\tif x:  ", 99, false)) == "    if x:  "
+    // A dot that is really in the text looks different from the mark.
+    let real = line_of("\u{00B7} ", 0, true).rich
+    assert real.spans[0].face == .Mono && real.spans[1].face == .Mark
+}
+
+/// The rows of a line that changes, 6 characters wide.
+priv fn marked_rows(text: str) -> str {
+    let w = learned("$DOT\u{2192}$text")
+    let (r, lines) = wrap_marked(w, reveal_line(w, text, text.len(), true).rich, BASE_PT, 48.0)
+    let rows: Vec<str> = []
+    for l in lines { rows.push(std.text.join([r.text[s.from..s.to].clone() for s in l.segs], "")) }
+    std.text.join(rows, "|")
+}
+
+test "the spaces a row ends in show as dots, and what stands for a tab doesn't" {
+    assert marked_rows("abc/defgh") == "abc/|defgh"
+    assert marked_rows("abc/ defgh") == "abc/\u{B7}|defgh"
+    assert marked_rows("ab          c") == "ab\u{B7}\u{B7}\u{B7}\u{B7}|\u{B7}\u{B7}\u{B7}\u{B7}\u{B7}\u{B7}|c"
+    assert marked_rows("\t  ab cdef") == "\u{2192}\u{B7}\u{B7}|ab\u{B7}|cdef"
+    assert marked_rows("\tabcde") == "\u{2192}|abcde"
+    assert marked_rows("a b") == "a b" && marked_rows("") == ""
+}
+
+test "a path that is too long loses its middle, never its end" {
+    let w = flat()
+    let path = "a/very/long/way/down/to/the/place/where/notes.txt"
+    let short = shorten(w, name_of(path, .Body).rich, BASE_PT, 200.0).text
+    assert short.starts_with("a/") && short.ends_with("notes.txt") && short.contains("\u{2026}")
+    assert shorten(w, name_of("notes.txt", .Body).rich, BASE_PT, 200.0).text == "notes.txt"
+}
+test "whatever is in a shortened path, it fits, and both ends are the path's own" (seed: u64) {
+    let bits = ["folder/", "\u{202E}", "a", "\u{5D0}\u{5D1}", " ", "\u{4E2D}", "e\u{301}", "\u{200B}\u{200B}"]
+    let next = seed + 29
+    for _round in 0..40u64 {
+        let path = ""
+        for _b in 0..30u64 {
+            next = std.hash.mix64(next)
+            path.push(bits[next % bits.len()])
+        }
+        let w = learned(path)
+        let whole = name_of(path, .Code).rich
+        let width = 120.0 + (next % 300).to_f32()
+        let short = shorten(w, whole, UI_PT, width)
+        assert room_of(w, short, UI_PT, 0, short.text.len()) <= width
+        if short.text != whole.text {
+            let gap = std.text.find(short.text, "\u{2026}") catch { std.NotFound => 0 }
+            assert whole.text.starts_with(short.text[0..gap]) && whole.text.ends_with(short.text[gap + 3..short.text.len()])
+            // Most of the room is used, so nothing is left out that would have fitted.
+            assert room_of(w, short, UI_PT, 0, short.text.len()) > width - 60.0
+        }
+    }
+}

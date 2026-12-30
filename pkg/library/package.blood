@@ -1,0 +1,9 @@
+/// Finds model files on this Mac and says which ones the engine can load. Reads files, never writes.
+Package {
+    name: "library"
+    caps: [.Fs]
+    deps: [
+        Dep { name: "domain" }
+        Dep { name: "gguf", source: .Blood }
+    ]
+}

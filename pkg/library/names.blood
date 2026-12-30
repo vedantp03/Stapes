@@ -1,0 +1,209 @@
+/// What a file name and the short codes inside a GGUF file mean to a person.
+namespace library
+
+priv const EXTENSION: str = ".gguf"
+/// Longest name shown. Names come from the file itself, so they can be anything.
+priv const MAX_LABEL_BYTES: u64 = 80
+/// Highest `general.file_type` that [[file_type_label]] knows.
+priv const MAX_FILE_TYPE: u32 = 38
+
+/// `name` without its ".gguf" ending in any letter case, or `None` for other files.
+priv fn file_stem(name: str) -> Option<str> {
+    if name.len() <= EXTENSION.len() { return .None }
+    let cut = name.len() - EXTENSION.len()
+    if !name.is_char_boundary(cut) { return .None }
+    if !std.text.eq_ignore_ascii_case(name[cut..name.len()], EXTENSION) { return .None }
+    .Some(name[0..cut].clone())
+}
+
+/// Files that only come along with a model: vision add-ons, and the later parts of a split model.
+priv fn is_extra_file(stem: str) -> bool {
+    if std.text.lower(stem).contains("mmproj") { return true }
+    split_part(stem) is .Some(s) && s.part > 1
+}
+
+/// Position of one file in a model split as "name-00001-of-00003".
+@derive(Copy, Eq, Show)
+priv struct SplitPart {
+    priv part: u64
+    priv count: u64
+    /// Length of the name before the "-00001-of-00003" ending.
+    priv name_len: u64
+}
+
+priv fn split_part(stem: str) -> Option<SplitPart> {
+    let of = std.text.rfind(stem, "-of-") catch { NotFound {} => return .None }
+    let dash = std.text.rfind(stem[0..of], "-") catch { NotFound {} => return .None }
+    // Always five digits each, so a whole model called "story-2-of-5" isn't taken for a part.
+    if of - dash != 6 || stem.len() - of != 9 { return .None }
+    let part = std.num.parse_u64(stem[dash + 1..of]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    let count = std.num.parse_u64(stem[of + 4..stem.len()]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    .Some(SplitPart { part, count, name_len: dash })
+}
+
+/// A readable name from a file name: "tiny-chat.Q4_K_M" becomes "tiny chat".
+priv fn name_from_stem(stem: str) -> str {
+    let end = if split_part(stem) is .Some(s) { s.name_len } else { stem.len() }
+    let base = stem[0..end].clone()
+    if find_quant(base) is .Some(q) {
+        base = "${base[0..q.at]}-${base[q.at + q.label.len()..base.len()]}"
+    }
+    let name = readable(base)
+    if name.is_empty() { tidy(stem) } else { name }
+}
+
+/// "Qwen3-0.6B" becomes "Qwen3 0.6B". A name that already has spaces keeps its dashes.
+priv fn readable(text: str) -> str {
+    let name = tidy(text)
+    if !name.contains(" ") { name = tidy(name.replace("-", " ").replace("_", " ")) }
+    std.text.trim_matches(name, " .-_")
+}
+
+/// Text from a file made safe to draw on one line: no control characters, single spaces, not long.
+priv fn tidy(text: str) -> str {
+    let out = ""
+    let gap = false
+    for c in text.chars() {
+        if c <= 0x20 || (c >= 0x7f && c <= 0xa0) {
+            gap = !out.is_empty()
+            continue
+        }
+        if gap { out.push(" ") }
+        gap = false
+        std.text.push_scalar(mut out, c)
+        if out.len() >= MAX_LABEL_BYTES { break }
+    }
+    out
+}
+
+priv struct FoundQuant {
+    priv label: str
+    priv at: u64
+}
+
+/// The weight format named in a file name, such as "Q4_K_M", when it stands as a word of its own.
+priv fn find_quant(stem: str) -> Option<FoundQuant> {
+    let upper = std.text.ascii_upper_str(stem)
+    for file_type in 0..=MAX_FILE_TYPE {
+        let label = file_type_label(file_type)
+        if label.is_empty() { continue }
+        let at = std.text.rfind(upper, label) catch { NotFound {} => continue }
+        let end = at + label.len()
+        let starts = at == 0 || !std.text.is_ascii_alnum(upper.byte(at - 1))
+        let ends = end == upper.len() || !(std.text.is_ascii_alnum(upper.byte(end)) || upper.byte(end) == '_')
+        if starts && ends { return .Some(FoundQuant { label, at }) }
+    }
+    .None
+}
+
+/// Name of a `general.file_type` number, or "" for one that isn't in use.
+priv fn file_type_label(file_type: u32) -> str {
+    match file_type {
+        0 => "F32",
+        1 => "F16",
+        2 => "Q4_0",
+        3 => "Q4_1",
+        7 => "Q8_0",
+        8 => "Q5_0",
+        9 => "Q5_1",
+        10 => "Q2_K",
+        11 => "Q3_K_S",
+        12 => "Q3_K_M",
+        13 => "Q3_K_L",
+        14 => "Q4_K_S",
+        15 => "Q4_K_M",
+        16 => "Q5_K_S",
+        17 => "Q5_K_M",
+        18 => "Q6_K",
+        19 => "IQ2_XXS",
+        20 => "IQ2_XS",
+        21 => "Q2_K_S",
+        22 => "IQ3_XS",
+        23 => "IQ3_XXS",
+        24 => "IQ1_S",
+        25 => "IQ4_NL",
+        26 => "IQ3_S",
+        27 => "IQ3_M",
+        28 => "IQ2_S",
+        29 => "IQ2_M",
+        30 => "IQ4_XS",
+        31 => "IQ1_M",
+        32 => "BF16",
+        36 => "TQ1_0",
+        37 => "TQ2_0",
+        38 => "MXFP4",
+        _ => "",
+    }
+}
+
+/// Name of a tensor's `ggml_type`. Covers every type `gguf.block_layout` accepts.
+priv fn weight_label(elem_type: u32) -> str {
+    match elem_type {
+        0 => "F32",
+        1 => "F16",
+        2 => "Q4_0",
+        3 => "Q4_1",
+        6 => "Q5_0",
+        7 => "Q5_1",
+        8 => "Q8_0",
+        9 => "Q8_1",
+        10 => "Q2_K",
+        11 => "Q3_K",
+        12 => "Q4_K",
+        13 => "Q5_K",
+        14 => "Q6_K",
+        15 => "Q8_K",
+        16 => "IQ2_XXS",
+        17 => "IQ2_XS",
+        18 => "IQ3_XXS",
+        19 => "IQ1_S",
+        20 => "IQ4_NL",
+        21 => "IQ3_S",
+        22 => "IQ2_S",
+        23 => "IQ4_XS",
+        29 => "IQ1_M",
+        30 => "BF16",
+        34 => "TQ1_0",
+        35 => "TQ2_0",
+        39 => "MXFP4",
+        40 => "NVFP4",
+        41 => "Q1_0",
+        42 => "Q2_0",
+        43 => "FP8",
+        _ => "Integer",
+    }
+}
+
+/// Start of a `general.architecture` value and the name people know the model by. The first match
+/// wins, so longer entries come before shorter ones.
+priv const FAMILIES: [(str, str); 20] = [
+    ("qwen3moe", "Qwen3 MoE"),
+    ("qwen3vl", "Qwen3 VL"),
+    ("qwen3next", "Qwen3 Next"),
+    ("qwen2", "Qwen2 and Qwen2.5"),
+    ("gemma", "Gemma"),
+    ("llama4", "Llama 4"),
+    ("mistral", "Mistral"),
+    ("phi", "Phi"),
+    ("gpt-oss", "GPT-OSS"),
+    ("deepseek", "DeepSeek"),
+    ("glm", "GLM"),
+    ("chatglm", "GLM"),
+    ("granite", "Granite"),
+    ("cohere", "Command R"),
+    ("command-r", "Command R"),
+    ("falcon", "Falcon"),
+    ("nemotron", "Nemotron"),
+    ("olmo", "OLMo"),
+    ("lfm2", "LFM2"),
+    ("smollm3", "SmolLM3"),
+]
+
+/// Why the engine can't load a model of architecture `arch`.
+priv fn family_reason(arch: str) -> str {
+    if arch.contains("bert") { return EMBEDDING_REASON }
+    for family in FAMILIES {
+        if arch.starts_with(family.0) { return "${family.1} models aren't supported yet" }
+    }
+    "This kind of model (${tidy(arch)}) isn't supported yet"
+}

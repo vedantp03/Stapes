@@ -1,0 +1,7 @@
+/// HTTP requests to the engine and an incremental decoder for its streamed replies.
+/// Bytes in, events out: no sockets, no files, no clock.
+Package {
+    name: "wire"
+    caps: []
+    deps: [Dep { name: "domain" }]
+}

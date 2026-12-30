@@ -1,0 +1,108 @@
+/// Finds GGUF model files and says which ones the engine can load. Only ever reads.
+namespace library
+
+/// Folder levels searched below each folder given to [[scan]]. LM Studio nests two deep
+/// (publisher/repo) and the Hugging Face cache up to four.
+priv const MAX_DEPTH: u64 = 4
+/// Directory entries looked at per folder given to [[scan]], so that pointing the app at a whole
+/// disk by mistake ends quickly.
+priv const MAX_ENTRIES: u64 = 10_000
+
+/// The folders searched without any setup: Stapes's own, then LM Studio's current and older ones.
+pub fn default_dirs(home: str) -> Vec<str> {
+    if home.is_empty() { return [] }
+    [
+        std.path.join(home, ".stapes/models"),
+        std.path.join(home, ".lmstudio/models"),
+        std.path.join(home, ".cache/lm-studio/models"),
+    ]
+}
+
+/// Every model file under `dirs`, ready ones first, then by name. Never fails: folders that can't
+/// be read are skipped, and files that can't be used are listed with the reason.
+pub fn scan(dirs: [str]) -> Vec<domain.ModelInfo> needs { std.sys.Fs } {
+    let models: Vec<domain.ModelInfo> = []
+    let seen: Set<(u64, u64, u64)> = Set.new()
+    for dir in dirs {
+        for path in find_files(dir) {
+            // Links and overlapping folders can lead to one file twice, so compare identities.
+            if file_key(path) is .Some(key) {
+                if !seen.insert(key) { continue }
+            }
+            if describe(path) is .Some(model) { models.push(model.clone()) }
+        }
+    }
+    models.sort_by { a, b => compare(a, b) }
+    models
+}
+
+priv fn compare(a: domain.ModelInfo, b: domain.ModelInfo) -> Ordering {
+    let a_ready = a.support is .Ready
+    let b_ready = b.support is .Ready
+    if a_ready != b_ready { return if a_ready { .Less } else { .Greater } }
+    let by_name = std.text.cmp(std.text.lower(a.name), std.text.lower(b.name))
+    if by_name != .Equal { return by_name }
+    std.text.cmp(a.path, b.path)
+}
+
+priv struct Folder {
+    priv path: str
+    priv depth: u64
+}
+
+/// Paths of the GGUF files under `root`. Goes level by level, so the entry limit cuts off the
+/// deepest files first and a link back to a parent folder can't hide anything.
+priv fn find_files(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    if root.is_empty() { return found }
+    let folders: Vec<Folder> = [Folder { path: root.clone(), depth: 0 }]
+    let seen: Set<(u64, u64, u64)> = Set.new()
+    let entries_left = MAX_ENTRIES
+    let next: u64 = 0
+    while next < folders.len() {
+        let folder = folders[next].path.clone()
+        let depth = folders[next].depth
+        next += 1
+        if file_key(folder) is .Some(key) {
+            if !seen.insert(key) { continue }
+        }
+        let entries = std.sys.Fs.list(folder) catch { std.sys.IoError { .. } => continue }
+        for entry in entries {
+            if entries_left == 0 { return found }
+            entries_left -= 1
+            // Hidden entries include the "._Model.gguf" files macOS leaves on external drives.
+            if entry.name.starts_with(".") { continue }
+            let path = std.path.join(folder, entry.name)
+            if is_folder(path, entry.kind) {
+                if depth < MAX_DEPTH { folders.push(Folder { path, depth: depth + 1 }) }
+            } else if file_stem(entry.name) is .Some(stem) {
+                if !is_extra_file(stem) { found.push(path) }
+            }
+        }
+    }
+    found
+}
+
+/// Follows links, because people keep models on other drives and link to them.
+priv fn is_folder(path: str, kind: std.sys.FileKind) -> bool needs { std.sys.Fs } {
+    match kind {
+        .Dir => true,
+        .File => false,
+        .Symlink | .Other => stat(path) is .Some(st) && st.kind is .Dir,
+    }
+}
+
+/// Metadata of what `path` leads to, or `None` for a broken link or a missing file.
+priv fn stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    .Some(st)
+}
+
+/// Identity of the file or folder `path` leads to, equal for every link to it.
+priv fn file_key(path: str) -> Option<(u64, u64, u64)> needs { std.sys.Fs } {
+    let .Some(st) = stat(path) else { return .None }
+    let .Some(id) = st.file_id() else { return .None }
+    .Some((id.dev, id.low, id.high))
+}

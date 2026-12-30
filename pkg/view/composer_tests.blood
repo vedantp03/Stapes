@@ -1,0 +1,260 @@
+/// Writes in the composer the way a person would: with keys, the mouse, and an input method.
+namespace view
+
+priv const NONE: ui.Mods = ui.Mods {}
+
+priv fn type_in(mut w: ui.Scene<view.Msg>, mut d: Desk, text: str) { tell(mut w, mut d, .Commit { text: text.clone() }) }
+
+priv fn words_box(w: ui.Scene<view.Msg>) -> ui.Rect { w.rect_of(bar_id().child("words")) ?? ui.Rect.zero() }
+
+/// Where the cursor is drawn, from the top left of the text.
+priv fn cursor_at(w: ui.Scene<view.Msg>, row: u64) -> Option<f32> {
+    let bar = bar_id().child("words").child("lines").index(row).child("cursor").child("bar")
+    let .Some(r) = w.rect_of(bar) else { return .None }
+    .Some(r.x - words_box(w).x - EDIT_PAD_X)
+}
+
+/// The text with `[` and `]` around the selection, or `|` at the cursor.
+priv fn marked(d: view.Draft) -> str {
+    let (a, b) = (chosen_from(d), chosen_to(d))
+    let n = d.value.len()
+    if a == b { return "${d.value[0..a]}|${d.value[a..n]}" }
+    "${d.value[0..a]}[${d.value[a..b]}]${d.value[b..n]}"
+}
+
+test "arrows, words, lines and Shift move the cursor over line breaks" {
+    let d = a_desk()
+    let w = writing(mut d)
+    type_in(mut w, mut d, "one two\nthree\nfour five")
+    assert marked(d.s.composer) == "one two\nthree\nfour five|"
+    press(mut w, mut d, .Left, ui.Mods { opt: true })
+    assert marked(d.s.composer) == "one two\nthree\nfour |five"
+    press(mut w, mut d, .Home, NONE)
+    assert marked(d.s.composer) == "one two\nthree\n|four five"
+    press(mut w, mut d, .Left, NONE)
+    assert marked(d.s.composer) == "one two\nthree|\nfour five"
+    press(mut w, mut d, .Left, ui.Mods { cmd: true, shift: true })
+    assert marked(d.s.composer) == "one two\n[three]\nfour five"
+    press(mut w, mut d, .Right, NONE)
+    assert marked(d.s.composer) == "one two\nthree|\nfour five"
+    press(mut w, mut d, .Up, ui.Mods { cmd: true })
+    press(mut w, mut d, .Right, ui.Mods { cmd: true })
+    assert marked(d.s.composer) == "one two|\nthree\nfour five"
+    press(mut w, mut d, .Char { ch: 'a' }, ui.Mods { cmd: true })
+    assert marked(d.s.composer) == "[one two\nthree\nfour five]"
+}
+
+test "up and down keep their place across a short line, and run to the ends" {
+    let d = a_desk()
+    let w = writing(mut d)
+    type_in(mut w, mut d, "abcdef\nx\nabcdef")
+    press(mut w, mut d, .Left, NONE)
+    press(mut w, mut d, .Up, NONE)
+    assert marked(d.s.composer) == "abcdef\nx|\nabcdef"
+    press(mut w, mut d, .Up, NONE)
+    assert marked(d.s.composer) == "abcde|f\nx\nabcdef"
+    press(mut w, mut d, .Up, NONE)
+    assert marked(d.s.composer) == "|abcdef\nx\nabcdef"
+    press(mut w, mut d, .Down, ui.Mods { shift: true })
+    assert marked(d.s.composer) == "[abcdef\n]x\nabcdef"
+    press(mut w, mut d, .Down, NONE)
+    press(mut w, mut d, .Down, NONE)
+    assert marked(d.s.composer) == "abcdef\nx\nabcdef|"
+}
+
+test "deleting takes a letter, a word, a line, a line break or the selection" {
+    let d = a_desk()
+    let w = writing(mut d)
+    type_in(mut w, mut d, "one two\nthree four")
+    press(mut w, mut d, .Backspace, NONE)
+    press(mut w, mut d, .Backspace, ui.Mods { opt: true })
+    assert marked(d.s.composer) == "one two\nthree |"
+    press(mut w, mut d, .Backspace, ui.Mods { cmd: true })
+    assert marked(d.s.composer) == "one two\n|"
+    press(mut w, mut d, .Backspace, ui.Mods { cmd: true })
+    assert marked(d.s.composer) == "one two|"
+    press(mut w, mut d, .Left, ui.Mods { opt: true, shift: true })
+    type_in(mut w, mut d, "2")
+    assert marked(d.s.composer) == "one 2|"
+    press(mut w, mut d, .Up, NONE)
+    press(mut w, mut d, .Delete, NONE)
+    assert marked(d.s.composer) == "|ne 2"
+}
+
+test "undo takes back a word at a time and redo brings it back" {
+    let d = a_desk()
+    let w = writing(mut d)
+    for ch in ["h", "i", " ", "y", "o", "u"] { type_in(mut w, mut d, ch) }
+    d.s.composer.paste("\nand me\nand all")
+    show(mut w, d)
+    let cmd = ui.Mods { cmd: true }
+    press(mut w, mut d, .Char { ch: 'z' }, cmd)
+    assert marked(d.s.composer) == "hi you|"
+    press(mut w, mut d, .Char { ch: 'z' }, cmd)
+    assert marked(d.s.composer) == "hi |"
+    press(mut w, mut d, .Char { ch: 'z' }, ui.Mods { cmd: true, shift: true })
+    press(mut w, mut d, .Char { ch: 'z' }, ui.Mods { cmd: true, shift: true })
+    assert marked(d.s.composer) == "hi you\nand me\nand all|"
+    // Typing after an undo leaves nothing to redo.
+    press(mut w, mut d, .Char { ch: 'z' }, cmd)
+    type_in(mut w, mut d, "!")
+    press(mut w, mut d, .Char { ch: 'z' }, ui.Mods { cmd: true, shift: true })
+    assert marked(d.s.composer) == "hi you!|"
+}
+
+test "Cmd+V asks the app for the clipboard, and Cmd+X takes the selection out" {
+    let d = a_desk()
+    let w = writing(mut d)
+    type_in(mut w, mut d, "keep\ncut\nme")
+    press(mut w, mut d, .Char { ch: 'v' }, ui.Mods { cmd: true })
+    assert d.sent == ["type", "paste"]
+    d.s.composer.paste("a\r\nb\rc\u{0}")
+    show(mut w, d)
+    assert marked(d.s.composer) == "keep\ncut\nmea\nb\nc|"
+    for _i in 0..7u64 { press(mut w, mut d, .Left, ui.Mods { shift: true }) }
+    assert marked(d.s.composer) == "keep\ncut\n[mea\nb\nc]"
+    press(mut w, mut d, .Char { ch: 'c' }, ui.Mods { cmd: true })
+    assert marked(d.s.composer) == "keep\ncut\n[mea\nb\nc]"
+    press(mut w, mut d, .Char { ch: 'x' }, ui.Mods { cmd: true })
+    assert marked(d.s.composer) == "keep\ncut\n|"
+}
+
+test "the mouse places the cursor, drags a selection and picks words and lines" {
+    let d = a_desk()
+    let w = writing(mut d)
+    type_in(mut w, mut d, "alpha beta\ngamma")
+    let r = words_box(w)
+    let (x, y) = (r.x + EDIT_PAD_X, r.y + EDIT_PAD_Y + 4.0)
+    tell(mut w, mut d, .Down { x: x + 0.5, y })
+    tell(mut w, mut d, .Up { x: x + 0.5, y })
+    assert marked(d.s.composer) == "|alpha beta\ngamma"
+    // Moving the mouse selects only while its button is down.
+    tell(mut w, mut d, .Move { x: x + 300.0, y })
+    assert marked(d.s.composer) == "|alpha beta\ngamma"
+    tell(mut w, mut d, .Down { x: x + 300.0, y })
+    tell(mut w, mut d, .Move { x: x + 300.0, y: y + EDIT_LINE })
+    assert marked(d.s.composer) == "alpha beta[\ngamma]"
+    tell(mut w, mut d, .Up { x: x + 300.0, y: y + EDIT_LINE })
+    tell(mut w, mut d, .Move { x, y })
+    assert marked(d.s.composer) == "alpha beta[\ngamma]"
+}
+
+test "a double click picks a word, a third the line" {
+    let d = a_desk()
+    let w = writing(mut d)
+    type_in(mut w, mut d, "alpha beta\ngamma")
+    let r = words_box(w)
+    let (x, y) = (r.x + EDIT_PAD_X + 6.0, r.y + EDIT_PAD_Y + 4.0)
+    for _i in 0..2u64 {
+        tell(mut w, mut d, .Down { x, y })
+        tell(mut w, mut d, .Up { x, y })
+    }
+    assert marked(d.s.composer) == "[alpha] beta\ngamma"
+    tell(mut w, mut d, .Down { x, y })
+    tell(mut w, mut d, .Up { x, y })
+    assert marked(d.s.composer) == "[alpha beta]\ngamma"
+}
+
+test "the composer grows to eight lines, then scrolls to keep the cursor in sight" {
+    let d = a_desk()
+    let w = writing(mut d)
+    let one = words_box(w).h
+    let bottom = words_box(w).y + one
+    type_in(mut w, mut d, "a\nb\nc")
+    assert words_box(w).h == one + 2.0 * EDIT_LINE
+    assert words_box(w).y + words_box(w).h == bottom
+    for i in 0..20u64 { type_in(mut w, mut d, "\nline $i") }
+    assert words_box(w).h == one + 7.0 * EDIT_LINE
+    assert words_box(w).y + words_box(w).h == bottom
+    assert cursor_at(w, 22) is .Some(_)
+    press(mut w, mut d, .Up, ui.Mods { cmd: true })
+    assert cursor_at(w, 0) is .Some(_) && cursor_at(w, 22) is .None
+    // The wheel looks around without moving the cursor, and typing comes back to it.
+    let r = words_box(w)
+    for _i in 0..60u64 { tell(mut w, mut d, .Wheel { x: r.x + 50.0, y: r.y + 50.0, dy: 7.0 }) }
+    assert cursor_at(w, 0) is .None && marked(d.s.composer).starts_with("|a")
+    assert w.rect_of(bar_id().child("words").child("lines").index(22)) is .Some(_)
+    type_in(mut w, mut d, "z")
+    assert cursor_at(w, 0) is .Some(_)
+    assert d.s.scroll == view.Scroll.Bottom
+}
+
+test "text being composed shows at the cursor and is not sent or kept until it is done" {
+    let d = a_desk()
+    let w = writing(mut d)
+    type_in(mut w, mut d, "ab")
+    press(mut w, mut d, .Left, NONE)
+    let was = cursor_at(w, 0)
+    tell(mut w, mut d, .Preedit { text: "ni", cursor_start: 2, cursor_end: 2 })
+    assert d.s.composer.value == "ab" && cursor_at(w, 0) > was
+    press(mut w, mut d, .Enter, NONE)
+    assert !(d.sent == ["send"]) && d.s.composer.value == "ab"
+    type_in(mut w, mut d, "\u{4F60}")
+    assert marked(d.s.composer) == "a\u{4F60}|b"
+}
+
+test "right to left text puts the cursor on the left and arrows follow the eye" {
+    let d = a_desk()
+    let w = writing(mut d)
+    type_in(mut w, mut d, "\u{5E9}\u{5DC}\u{5D5}\u{5DD}")
+    let end = cursor_at(w, 0) ?? 0.0
+    press(mut w, mut d, .Right, NONE)
+    assert marked(d.s.composer) == "\u{5E9}\u{5DC}\u{5D5}|\u{5DD}"
+    assert (cursor_at(w, 0) ?? 0.0) > end
+}
+
+test "the page keys still move the chat, and Tab still leaves the composer" {
+    let d = long_desk()
+    let w = writing(mut d)
+    type_in(mut w, mut d, "a\nb")
+    d.sent.clear()
+    press(mut w, mut d, .PageUp, NONE)
+    assert d.sent == ["scroll"]
+    press(mut w, mut d, .Tab, NONE)
+    assert w.focused() != view.composer_id() && !d.s.composer.focused
+    assert d.s.composer.value == "a\nb"
+}
+
+test "after Send the composer is empty, one line high and still has the cursor" {
+    let d = a_desk()
+    let w = writing(mut d)
+    let one = words_box(w).h
+    type_in(mut w, mut d, "a\nb\nc")
+    d.s.composer.clear()
+    show(mut w, d)
+    assert words_box(w).h == one && cursor_at(w, 0) == .Some(0.0)
+    type_in(mut w, mut d, "next")
+    assert d.s.composer.value == "next"
+    d.s.composer.set("a question\nthat came back")
+    assert marked(d.s.composer) == "a question\nthat came back|"
+}
+
+test "the composer survives edits that point outside its text or inside a letter" {
+    let family = "\u{1F469}\u{200D}\u{1F467}"
+    for at in [0u64, 1, 2, 3, 7, 900] {
+        let d = view.Draft {}
+        d.set("a${family}b")
+        d.apply_change(view.Change { act: .Select { anchor: 900, caret: at, goal: .None }, top: 40.0 })
+        d.apply_change(view.Change { act: .Replace { from: at, to: at + 1, text: "" }, top: 0.0 })
+        let after = d.value.clone()
+        // The family goes as a whole or stays as a whole.
+        assert after == "a${family}b" || after == "${family}b" || after == "ab"
+        d.apply_change(view.Change { act: .Undo, top: 0.0 })
+        assert d.value == "a${family}b"
+        d.apply_change(view.Change { act: .Redo, top: 0.0 })
+        assert d.value == after
+    }
+}
+
+test "a screen reader can move the selection and replace a part of the text" {
+    let d = a_desk()
+    let w = writing(mut d)
+    type_in(mut w, mut d, "one\ntwo")
+    let select = ui.FieldChange { operation: .Select, selection: ui.FieldSelection { anchor: 0, caret: 3 } }
+    assert w.edit_field_with(mut d, view.composer_id(), select, desk_draw, desk_on)
+    show(mut w, d)
+    assert marked(d.s.composer) == "[one]\ntwo"
+    let change = ui.FieldChange { operation: .Commit, selection: ui.FieldSelection { anchor: 4, caret: 7 }, text: "2" }
+    assert w.edit_field_with(mut d, view.composer_id(), change, desk_draw, desk_on)
+    assert marked(d.s.composer) == "one\n2|"
+}

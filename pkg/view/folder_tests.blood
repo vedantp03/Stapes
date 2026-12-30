@@ -1,0 +1,441 @@
+/// Working in a project folder. The user decides by what these screens say, so the tests read them.
+namespace view
+
+/// Every word on screen, in the order it is drawn.
+priv fn words_on(w: ui.Scene<view.Msg>) -> str { str.from_utf8_slice(w.a11y.curr.name_bytes()) catch { std.Malformed => "(broken text)" } }
+
+priv fn a_change(path: str, creates: bool, before: str, after: str) -> domain.FileChange {
+    domain.FileChange { path: path.clone(), creates, before: before.clone(), after: after.clone() }
+}
+
+priv fn a_call(name: str, path: str, state: domain.CallState, result: str) -> domain.ToolCall {
+    domain.ToolCall { id: "c", name: name.clone(), arguments: "{\"path\": \"$path\"}", state, result: result.clone() }
+}
+
+priv fn a_write(state: domain.CallState, move change: domain.FileChange) -> domain.ToolCall {
+    domain.ToolCall { change: .Some(move change), ..a_call("write_file", "from the model", state, "") }
+}
+
+priv fn a_step(text: str, move calls: Vec<domain.ToolCall>) -> domain.ChatMessage {
+    domain.ChatMessage { role: .Assistant, text: text.clone(), calls: move calls }
+}
+
+/// A chat in a folder whose reply, made of `steps`, is still running when `live`.
+priv fn folder_desk(live: bool, move steps: Vec<domain.ChatMessage>) -> Desk {
+    let d = a_desk()
+    d.s.conversations[0].folder = "/projects/site"
+    d.s.conversations[0].messages = [user_says("Make it so")]
+    d.s.conversations[0].messages.append_cloned(steps)
+    d.s.replying = live
+    d.s.replying_in = 11
+    d
+}
+
+priv fn main_id() -> ui.Id { window_id().child("main") }
+priv fn card_id(message: u64, part: u64) -> ui.Id { piece_id(message, part).child("card") }
+
+test "a new chat can be given a folder, another one, or none again" {
+    let d = a_desk()
+    d.s.selected = .None
+    let w = open_scene(d)
+    let welcome = main_id().child("welcome")
+    assert words_on(w).contains("Work in a folder")
+    assert click(mut w, mut d, welcome.child("folder"))
+    d.s.folder = "/projects/my site"
+    show(mut w, d)
+    let said = words_on(w)
+    assert !said.contains("Work in a folder")
+    for part in ["my site", "/projects/my site", "can read the files in it", "You approve every change"] { assert said.contains(part) }
+    assert click(mut w, mut d, welcome.child("buttons").child("folder"))
+    assert click(mut w, mut d, welcome.child("buttons").child("remove"))
+    assert d.sent == ["choose folder", "choose folder", "clear folder"]
+    assert w.focused() == view.composer_id()
+    // Without a model there is nothing that could work in it.
+    d.s.model = .None
+    d.s.folder = ""
+    show(mut w, d)
+    assert !words_on(w).contains("Work in a folder")
+}
+
+test "a chat with a folder says which one, and other chats don't" {
+    let d = folder_desk(false, [a_step("Done.", [])])
+    let w = open_scene(d)
+    assert w.rect_of(main_id().child("folder")) is .Some(_)
+    assert words_on(w).contains("/projects/site")
+    d.s.conversations[0].folder = "/start/${"a long way down/".repeat(20)}the end"
+    show(mut w, d)
+    // The path fits beside the name, and keeps both of its ends.
+    let .Some(bar) = w.rect_of(main_id().child("folder")) else { assert false; return }
+    let .Some(path) = w.rect_of(main_id().child("folder").child("path")) else { assert false; return }
+    assert path.x + path.w <= bar.x + bar.w - 18.0
+    assert words_on(w).contains("\u{2026}")
+    d.s.conversations[0].folder = "/projects/evil\u{202E}etis"
+    show(mut w, d)
+    assert words_on(w).contains("U+202E") && !words_on(w).contains("\u{202E}")
+    d.s.selected = .Some(1)
+    show(mut w, d)
+    assert w.rect_of(main_id().child("folder")) is .None
+}
+
+test "each thing the model did is one line, and a failed one says why" {
+    let made = a_change("notes.txt", false, "a\nb\nc\n", "a\nB\nc\n")
+    let d = folder_desk(true, [a_step("I'll look first.", [
+        a_call("list_files", ".", .Done, "notes.txt")
+        a_call("list_files", "docs", .Done, "")
+        a_call("read_file", "notes.txt", .Done, "a")
+        a_call("read_file", "gone.txt", .Failed, "There is no file with this name.\nReally.")
+        a_write(.Done, made.clone())
+        a_write(.Done, a_change("new.txt", true, "", "x\n"))
+        a_call("edit_file", "same.txt", .Done, "It already has exactly this text.")
+        a_write(.Refused, made.clone())
+        a_call("delete_everything", "x", .Failed, "There is no such tool.")
+        a_call("read_file", "last.txt", .Pending, "")
+        a_call("read_file", "after.txt", .Pending, "")
+    ])])
+    d.s.conversations[0].messages[1].calls[7].result = "$SAID_NO Ask what they want instead."
+    let w = open_scene(d)
+    let said = words_on(w)
+    for part in [
+        "Listed the files", "Listed the files in docs", "Read notes.txt", "Couldn't read gone.txt", "There is no file with this name. Really."
+        "Edited notes.txt, 1 line added, 1 removed", "Created new.txt, 1 line added, 0 removed", "No change needed in same.txt"
+        "Did not change notes.txt", "You didn't allow it.", "Couldn't use the tool delete_everything", "Reading last.txt", "Next: read after.txt"
+    ] { assert said.contains(part) }
+    assert !said.contains("Allow")
+}
+
+test "why a change wasn't made is told truly" {
+    let c = a_write(.Refused, a_change("a", false, "1", "2"))
+    c.result = "Not done: the user stopped the reply."
+    assert call_reason(c, .Refused) == "The reply ended first."
+    c.result = "Not done: the user said no to this change. Ask what they want instead."
+    assert call_reason(c, .Refused) == "You didn't allow it."
+}
+
+test "a finished change opens to show its lines, stays where it was, and closes" {
+    let steps: Vec<domain.ChatMessage> = []
+    for i in 0..30u64 { steps.push(a_step("Step $i", [a_write(.Done, a_change("notes.txt", false, "old $i\n", "new $i\n"))])) }
+    let d = folder_desk(false, move steps)
+    let w = open_scene(d)
+    let line = piece_id(29, 1).child("call").child("line")
+    let y = top_of(w, line)
+    assert !words_on(w).contains("old 28")
+    assert click(mut w, mut d, line)
+    assert d.sent == ["open 29 0"]
+    assert words_on(w).contains("old 28") && words_on(w).contains("new 28")
+    assert (top_of(w, line) - y).abs() < 1.0
+    assert click(mut w, mut d, line)
+    assert !words_on(w).contains("old 28")
+}
+
+test "a change waits in a card, and only its buttons answer" {
+    let d = folder_desk(true, [a_step("Here it is.", [a_write(.Asking, a_change("hello.py", true, "", "print('hello')\n"))])])
+    let w = open_scene(d)
+    let said = words_on(w)
+    assert said.contains("Create hello.py?") && said.contains("print('hello')") && said.contains("Allow") && said.contains("Don't allow")
+    // The cursor may be in the composer, where Enter means something else.
+    w.input_with(mut d, .Focus { id: view.composer_id() }, desk_draw, desk_on)
+    w.input_with(mut d, .Commit { text: "wait" }, desk_draw, desk_on)
+    show(mut w, d)
+    d.sent.clear()
+    press(mut w, mut d, .Enter, ui.Mods {})
+    press(mut w, mut d, .Enter, ui.Mods { cmd: true })
+    assert d.sent == []
+    let foot = card_id(1, 1).child("foot")
+    assert click(mut w, mut d, foot.child("refuse"))
+    assert click(mut w, mut d, foot.child("allow"))
+    assert d.sent == ["refuse 1 0", "allow 1 0"]
+    // The keyboard can answer too, and is then taken off the button before another change gets there.
+    assert tab_to(mut w, mut d, foot.child("allow"), false)
+    d.sent.clear()
+    press(mut w, mut d, .Enter, ui.Mods {})
+    press(mut w, mut d, .Enter, ui.Mods {})
+    assert d.sent == ["allow 1 0"]
+    assert w.focused() == view.composer_id()
+}
+
+test "of two changes in one message, the second waits its turn" {
+    let d = folder_desk(true, [a_step("", [
+        a_write(.Asking, a_change("one.txt", false, "1\n", "one\n"))
+        a_call("write_file", "two.txt", .Pending, "")
+    ])])
+    let w = open_scene(d)
+    assert words_on(w).contains("Change one.txt?") && words_on(w).contains("Next: write two.txt")
+    d.s.conversations[0].messages[1].calls[0].state = .Pending
+    show(mut w, d)
+    // Allowed, and being carried out.
+    assert words_on(w).contains("Changing one.txt") && !words_on(w).contains("Allow")
+    d.s.conversations[0].messages[1].calls[0].state = .Done
+    d.s.conversations[0].messages[1].calls[1].change = .Some(a_change("two.txt", false, "2\n", "two\n"))
+    d.s.conversations[0].messages[1].calls[1].state = .Asking
+    show(mut w, d)
+    assert words_on(w).contains("Edited one.txt") && words_on(w).contains("Change two.txt?")
+    assert click(mut w, mut d, card_id(1, 1).child("foot").child("allow"))
+    assert d.sent == ["allow 1 1"]
+}
+
+test "a saved chat has no buttons for a change that nothing waits for" {
+    let d = folder_desk(false, [a_step("", [a_write(.Asking, a_change("a.txt", false, "1\n", "2\n")), a_call("read_file", "b.txt", .Pending, "")])])
+    let w = open_scene(d)
+    assert !words_on(w).contains("Allow")
+    assert words_on(w).contains("Did not change a.txt") && words_on(w).contains("Did not read b.txt") && words_on(w).contains("The reply ended first.")
+    // The same while another chat's reply is running.
+    d.s.replying = true
+    d.s.replying_in = 22
+    show(mut w, d)
+    assert !words_on(w).contains("Allow")
+}
+
+priv fn words_for(change: domain.FileChange) -> str {
+    let d = folder_desk(true, [a_step("", [a_write(.Asking, change.clone())])])
+    let w = open_scene(d)
+    words_on(w)
+}
+
+test "names and text from a hostile model can't pass for something else" {
+    let said = words_for(a_change("notes\u{202E}txt.\u{200B}sh", true, "", "a = 1\u{2066}\nb\u{0}\r\n\u{FEFF}c\n"))
+    assert said.contains("Create notesU+202Etxt.U+200Bsh?")
+    for code in ["U+2066", "U+0000", "U+000D", "U+FEFF"] { assert said.contains(code) }
+    for raw in ["\u{202E}", "\u{200B}", "\u{2066}", "\u{0}", "\u{FEFF}"] { assert !said.contains(raw) }
+    assert said.replace(" ", "").contains(CODED_NAME.replace(" ", "")) && said.replace(" ", "").contains(CODED_TEXT.replace(" ", ""))
+    // A name with a line break can't put words of its own into the heading.
+    assert words_for(a_change("a.txt?\n\nAllow", false, "", "x")).contains("Change a.txt?U+000AU+000AAllow?")
+    // Codes that are really in the text don't bring the notes along.
+    let plain = words_for(a_change("U+202E.txt", false, "", "U+202E\n"))
+    assert !plain.contains("don't show or could mislead")
+}
+
+test "changes that are easy to overlook are pointed out" {
+    assert words_for(a_change("a", false, "x\n", "x")).contains("No line break at the end of the file")
+    assert words_for(a_change("a", false, "if x:\n  y\n", "if x:\n\ty \n")).contains("Only spaces, tabs or line breaks change")
+    assert words_for(a_change("a", false, "x\n", "\n\nx\n")).contains("Only spaces, tabs or line breaks change")
+    assert !words_for(a_change("a", false, "x y\n", "xz y\n")).contains("Only spaces")
+    // Nothing in the comparison marks a line break, so this one is told apart in words.
+    for (before, after) in [("x y\n", "x y"), ("x y", "x y\n")] {
+        let words = words_for(a_change("a", false, before, after))
+        assert words.contains("Only the line break at the end of the file changes") && !words.contains("Dots and arrows")
+    }
+    assert words_for(a_change("a", false, "x\ny\n", "")).contains("This empties the file")
+    assert words_for(a_change("a", true, "", "")).contains("The new file is empty")
+    assert words_for(a_change("a", false, "x\n", "x\n")).contains("Nothing in the file changes")
+    assert words_for(a_change("a", false, "x\r\ny\r\n", "x\ny\n")).contains("U+000D")
+    let far = "1\n2\n3\n4\n5\n6\n7\n8\n9\n"
+    assert words_for(a_change("a", false, far, far.replace("9", "nine"))).contains("5 lines that don't change")
+}
+
+/// `count` lines with a name each, long enough to wrap now and then.
+priv fn many_lines(count: u64, word: str) -> str {
+    let out = ""
+    for i in 0..count {
+        out.push("<$word$i>")
+        if i % 9 == 0 { out.push(" and then some more words to fill the line".repeat(4)) }
+        out.push("\n")
+    }
+    out
+}
+
+test "every line of a long change can be reached, and the way to its start is by the buttons" {
+    let d = folder_desk(true, [a_step("", [a_write(.Asking, a_change("long.txt", false, many_lines(300, "old"), many_lines(300, "new")))])])
+    let w = open_scene(d)
+    // The buttons are in sight, and so are the file's name and the way to the top.
+    assert w.rect_of(card_id(1, 0).child("again").child("path")) is .Some(_) && top_of(w, card_id(1, 0).child("head")) < 0.0
+    assert click(mut w, mut d, card_id(1, 0).child("again").child("top"))
+    assert top_of(w, card_id(1, 0).child("head")) > 0.0 && words_on(w).contains("<old0>")
+    let seen = ""
+    for _i in 0..60u64 {
+        seen.push(words_on(w))
+        wheel(mut w, mut d, 400.0)
+    }
+    seen.push(words_on(w))
+    for i in 0..300u64 { assert seen.contains("<old$i>") && seen.contains("<new$i>") }
+    assert d.s.scroll is .Bottom
+}
+
+test "a long line is wrapped in full" {
+    let line = ""
+    for i in 0..200u64 { line.push("w$i,") }
+    let said = words_for(a_change("a", false, "", "$line\n"))
+    let shown = said.replace("\u{21B3}", "").replace(" ", "")
+    assert shown.contains(line)
+}
+
+test "two commands that differ in one space look different, wherever the line wraps" {
+    let dots: u64 = 0
+    for pad in 0..130u64 {
+        let start = "echo ${"x".repeat(pad)}; rm -rf /a/rather/long/path/to/the/build/"
+        let (apart, joined) = (words_for(a_change("a.sh", false, "", "$start src\n")), words_for(a_change("a.sh", false, "", "${start}src\n")))
+        // Between two words in one row, or as a dot. At the end of a row nobody would see it.
+        std.test.assert_msg(apart != joined && (apart.contains("build/ src") || apart.contains("build/\u{B7}")), "$pad: the space is hidden in $apart")
+        if apart.contains("build/\u{B7}") { dots += 1 }
+    }
+    // Otherwise no row ended in that space, and this test would prove nothing.
+    assert dots > 0
+}
+
+test "a space at the end of a row of the heading shows as a dot, and is read out as a space" {
+    let dots: u64 = 0
+    for pad in 0..90u64 {
+        let path = "${"x".repeat(pad)}/my- notes.txt"
+        let said = words_for(a_change(path, true, "", "x\n"))
+        assert said.contains("Create $path?") && !said.contains("Create \u{B7}")
+        if said.contains("my-\u{B7}") { dots += 1 }
+    }
+    assert dots > 0
+}
+
+test "a long run of spaces shows in full, wherever the line wraps" {
+    for before in [0u64, 1, 60, 90, 120] {
+        for (kind, change) in [
+            ("new", a_change("a", false, "", "${"x".repeat(before)}${" ".repeat(500)}y\n"))
+            ("gone", a_change("a", false, "${"x".repeat(before)}${" ".repeat(500)}y\n", ""))
+            ("with a tab", a_change("a", false, "", "\t${"x".repeat(before)}${" ".repeat(500)}y\n"))
+        ] { std.test.assert_eq("$kind after $before", words_for(change).split("\u{B7}").len() - 1, 500) }
+    }
+}
+
+test "the steps of one reply share one line of numbers and one Copy" {
+    let steps: Vec<domain.ChatMessage> = [
+        a_step("I'll look.", [a_call("read_file", "a.txt", .Done, "x")])
+        a_step("", [a_write(.Done, a_change("a.txt", false, "x\n", "y\n"))])
+        model_says("Done: *y* it is.")
+    ]
+    let d = folder_desk(false, move steps)
+    let w = open_scene(d)
+    let said = words_on(w)
+    assert said.split("tokens per second").len() == 2
+    assert w.rect_of(piece_id(1, 2)) is .None && !said.contains("answered with nothing")
+    assert click(mut w, mut d, piece_id(3, 1).child("foot").child("copy"))
+    assert d.sent == ["copy I'll look.\n\nDone: *y* it is."]
+    // Steps sit closer together than turns.
+    let step_gap = top_of(w, piece_id(2, 0)) - top_of(w, piece_id(1, 1)) - CALL_H
+    assert step_gap > 0.0 && step_gap < 12.0
+}
+
+test "a step that is still being written says so, and no numbers show before the end" {
+    let d = folder_desk(true, [a_step("I'll look.", [a_call("read_file", "a.txt", .Done, "x")]), a_step("", [])])
+    let w = open_scene(d)
+    assert words_on(w).contains("Working") && !words_on(w).contains("Copy")
+    d.s.conversations[0].messages[2].text = "Now I'll"
+    show(mut w, d)
+    assert words_on(w).contains("Working")
+}
+
+test "a reply that was stopped between steps says so and can still be copied" {
+    let d = folder_desk(false, [a_step("I'll look.", [a_call("read_file", "a.txt", .Refused, "Not done: the user stopped the reply.")])])
+    d.s.conversations[0].messages[1].stopped = true
+    let w = open_scene(d)
+    assert words_on(w).contains("Stopped") && words_on(w).contains("Copy")
+    d.s.conversations[0].messages[1].calls.clear()
+    d.s.conversations[0].messages[1].text = ""
+    show(mut w, d)
+    assert words_on(w).contains("Stopped before it answered")
+}
+
+test "the list of chats shows which one waits for an answer" {
+    let d = folder_desk(true, [a_step("", [a_write(.Asking, a_change("a", false, "1\n", "2\n"))])])
+    d.s.selected = .Some(1)
+    let w = open_scene(d)
+    let row = chats_id().child("chat").index(11)
+    assert words_on(w).contains("First, waits for your answer")
+    assert w.rect_of(row.child("asks")) is .Some(_) && w.rect_of(row.child("busy")) is .None
+    d.s.conversations[0].messages[1].calls[0].state = .Pending
+    show(mut w, d)
+    assert !words_on(w).contains("waits for your answer") && w.rect_of(row.child("busy")) is .Some(_)
+}
+
+test "whatever a model sends, nothing invisible reaches the screen, at any size" (seed: u64) {
+    let bits = ["a", " ", "\n", "\t", "\r", "\u{202E}", "\u{200B}", "\u{5E9}\u{5DC}", "\u{301}", "\u{1F44D}", "\u{0}", "/", "\u{4E2D}", "long ".repeat(40), "\u{FE0F}", "\u{AD}"]
+    let next = seed + 3
+    for round in 0..6u64 {
+        let parts = ["", "", ""]
+        for p in 0..3u64 {
+            next = std.hash.mix64(next)
+            for _b in 0..next % 40 {
+                next = std.hash.mix64(next)
+                parts[p].push(bits[next % bits.len()])
+            }
+        }
+        let d = folder_desk(true, [a_step("", [a_write(if round % 2 == 0 { .Asking } else { .Failed }, a_change(parts[0], round % 3 == 0, parts[1], parts[2]))])])
+        d.s.conversations[0].messages[1].calls[0].result = parts[2].clone()
+        d.s.conversations[0].messages[1].calls[0].arguments = parts[1].clone()
+        d.s.open_call = .Some(view.CallSpot { spot: view.Spot { chat: 11, message: 1 }, call: 0 })
+        let w = ui.Scene.open<view.Msg>(64, if round > 2 { 760.0 } else { WIN_W }, if round > 2 { 480.0 } else { 4000.0 })
+        show(mut w, d)
+        let said = words_on(w)
+        assert !said.is_empty()
+        for raw in ["\u{202E}", "\u{200B}", "\u{0}", "\u{FE0F}", "\u{AD}", "\r"] { assert !said.contains(raw) }
+    }
+}
+
+test "a finished reply says how many files really changed, whatever the model claims" {
+    let made = a_change("a.txt", false, "1\n", "2\n")
+    let steps: Vec<domain.ChatMessage> = [
+        a_step("", [a_write(.Done, made.clone()), a_write(.Done, a_change("b.txt", true, "", "x\n")), a_write(.Done, a_change("a.txt", false, "2\n", "3\n"))])
+        a_step("", [a_write(.Refused, a_change("c.txt", false, "1\n", "2\n")), a_write(.Failed, a_change("d.txt", false, "1\n", "2\n")), a_call("edit_file", "e.txt", .Done, "It already has exactly this text.")])
+        model_says("I fixed the bug in five files.")
+    ]
+    let d = folder_desk(false, move steps)
+    let w = open_scene(d)
+    // The same file twice counts once. What was refused, failed or not needed doesn't count.
+    assert words_on(w).contains("Changed 2 files")
+    let foot = piece_id(3, 1).child("foot")
+    assert top_of(w, foot.child("work")) > 0.0 && left_of(w, foot.child("work")) < left_of(w, foot.child("facts"))
+
+    // Only what happened since the last question counts, and nothing is said before the reply ends.
+    d.s.conversations[0].messages.push(user_says("And the other one?"))
+    d.s.conversations[0].messages.push(model_says("I fixed that one too."))
+    show(mut w, d)
+    assert words_on(w).contains("Changed 2 files") && words_on(w).contains("No files were changed")
+    d.s.replying = true
+    show(mut w, d)
+    assert words_on(w).contains("Changed 2 files") && !words_on(w).contains("No files were changed")
+    d.s.replying = false
+    d.s.conversations[0].messages[5].calls = [a_write(.Done, made.clone())]
+    show(mut w, d)
+    assert words_on(w).contains("Changed 1 file") && !words_on(w).contains("No files were changed")
+}
+
+test "the count of changed files is there for a reply without words, and never outside a folder" {
+    let d = folder_desk(false, [a_step("", [a_write(.Done, a_change("a.txt", false, "1\n", "2\n"))]), a_step("", [])])
+    let w = open_scene(d)
+    assert words_on(w).contains("answered with nothing") && words_on(w).contains("Changed 1 file")
+    d.s.conversations[0].messages[2].stopped = true
+    show(mut w, d)
+    assert words_on(w).contains("Stopped before it answered") && words_on(w).contains("Changed 1 file")
+    let plain = a_desk()
+    let p = open_scene(plain)
+    assert !words_on(p).contains("files were changed")
+}
+
+test "the foot stays inside its column in the smallest window" {
+    let d = folder_desk(false, [model_says("Nothing to do.")])
+    d.s.conversations[0].messages[1].first_token_ms = 12_345
+    let w = ui.Scene.open<view.Msg>(64, 760.0, 480.0)
+    w.prefer(.Instant)
+    show(mut w, d)
+    let foot = piece_id(1, 1).child("foot")
+    let .Some(all) = w.rect_of(piece_id(1, 1)) else { assert false; return }
+    for part in [foot.child("first").child("work"), foot.child("second").child("facts"), foot.child("second").child("copy")] {
+        let .Some(r) = w.rect_of(part) else { assert false; return }
+        assert r.x >= all.x && r.x + r.w <= all.x + all.w && r.y >= all.y && r.y + r.h <= all.y + all.h
+    }
+    assert words_on(w).contains("first token after 12.3 s")
+}
+
+priv fn left_of(w: ui.Scene<view.Msg>, id: ui.Id) -> f32 { if w.rect_of(id) is .Some(r) { r.x } else { -9999.0 } }
+
+test "warnings are in sight beside the buttons, however long the change is" {
+    let d = folder_desk(true, [a_step("", [a_write(.Asking, a_change("a\u{200B}b.txt", false, many_lines(300, "old"), ""))])])
+    let w = ui.Scene.open<view.Msg>(64, 760.0, 480.0)
+    w.prefer(.Instant)
+    show(mut w, d)
+    let card = card_id(1, 0)
+    let .Some(warning) = w.rect_of(card.child("warnings")) else { assert false; return }
+    let .Some(allow) = w.rect_of(card.child("foot").child("allow")) else { assert false; return }
+    assert warning.y > FOLDER_BAR && warning.y + warning.h < allow.y
+    // Two notes: the file is emptied, and its name has a hidden character.
+    assert warning.h >= 2.0 * NOTE_LINE
+    // A short card has them once, above the change.
+    d.s.conversations[0].messages[1].calls[0].change = .Some(a_change("a.txt", false, "1\n", ""))
+    show(mut w, d)
+    assert w.rect_of(card.child("warnings")) is .None && words_on(w).contains("This empties the file")
+}

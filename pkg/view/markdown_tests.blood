@@ -1,0 +1,179 @@
+namespace view
+
+/// Blocks written as short lines, so a failed test shows what was built.
+priv fn outline(text: str) -> str {
+    let out = ""
+    for p in parse_reply(text) {
+        match p.block {
+            .Prose { rich, level, marker } => {
+                out.push("P")
+                if level > 0 { out.push("h$level") }
+                if p.depth > 0 { out.push("d${p.depth}") }
+                if p.quotes > 0 { out.push("q${p.quotes}") }
+                if !marker.is_empty() { out.push("[$marker]") }
+                out.push(":")
+                for s in rich.spans { out.push("${if s.struck { "~" } else { "" }}${face_mark(s.face)}(${rich.text[s.from..s.to]})") }
+            }
+            .Code { lang, text: code } => out.push("C[$lang]:${code_shown(code)}")
+            .Table { rows, cols } => out.push("T${rows.len()}x$cols")
+            .Rule => out.push("R")
+        }
+        out.push("|")
+    }
+    out
+}
+
+priv fn face_mark(f: Face) -> str {
+    match f { .Body => "", .Strong => "b", .Emphasis => "e", .Code => "c", .Mono => "m", .Faint => "f", .Hidden => "h", .Mark => "k" }
+}
+
+test "a reply becomes paragraphs, lists, code, tables and rules" {
+    assert outline("Hello **big** `x + 1` world") == "P:(Hello )b(big)( )c(x + 1)( world)|"
+    assert outline("One\nTwo") == "P:(One\nTwo)|"
+    assert outline("# Title\n\ntext") == "Ph1:b(Title)|P:(text)|"
+    assert outline("- a\n- b\n  1. c\n  2. d\n- e") == "Pd1[\u{2022}]:(a)|Pd1[\u{2022}]:(b)|Pd2[1.]:(c)|Pd2[2.]:(d)|Pd1[\u{2022}]:(e)|"
+    assert outline("3. x\n4. y") == "Pd1[3.]:(x)|Pd1[4.]:(y)|"
+    assert outline("```rust ignore\nfn a() {}\n\tb\n```") == "C[rust]:fn a() {}\n    b|"
+    assert outline("- ```\n  x\n  ```") == "Pd1[\u{2022}]:|C[]:x|"
+    assert outline("> quoted\n\n---") == "Pq1:(quoted)|R|"
+    assert outline("| a | b |\n|---|---|\n| 1 | 2 |\n| 3 |") == "T3x2|"
+    assert outline("[Blood](https://blood.dev) and <https://a.b>") == "P:(Blood)f( (https://blood.dev))( and https://a.b)|"
+    assert outline("a <b>c</b> &amp; d") == "P:(a <b>c</b> & d)|"
+    assert outline("") == ""
+}
+
+test "marks still being written stay out of sight" {
+    assert settle("The **bold") == "The **bold**"
+    assert settle("The **bold*") == "The **bold**"
+    assert settle("The **") == "The"
+    assert settle("The *") == "The"
+    assert settle("The **bold**") == "The **bold**"
+    assert settle("Use `cat") == "Use `cat`"
+    assert settle("Use `") == "Use"
+    assert settle("**a *b") == "**a *b***"
+    assert settle("Some text\n-") == "Some text"
+    assert settle("Some text\n--") == "Some text"
+    assert settle("Items:\n1. one\n2") == "Items:\n1. one"
+    assert settle("Items:\n1. one\n2.") == "Items:\n1. one"
+    assert settle("42") == "42"
+    assert settle("2 * 3 = 6") == "2 * 3 = 6"
+    assert settle("2*3") == "2*3"
+    assert settle("Code:\n``") == "Code:"
+    assert settle("Code:\n```py") == "Code:"
+    assert settle("Code:\n```py\nx = **a") == "Code:\n```py\nx = **a"
+    assert settle("```py\nx\n``") == "```py\nx"
+    assert settle("See [the docs](https://exa") == "See the docs"
+    assert settle("See [the do") == "See the do"
+    assert settle("a[0] = 1") == "a[0] = 1"
+    assert settle("* one\n* **two") == "* one\n* **two**"
+}
+
+const TRICKY: str = """
+    # Title with **bold
+
+    Some *slanted* and **bold `code` text**, a [link](https://example.com/a_(b)) and 2 * 3 * 4.
+
+    1. first
+       - nested \\* item
+         > quoted **deep
+    2. second
+
+    ```rust
+    let x = "**not bold**"
+    ```
+
+    | a | `b \\| c` |
+    |:--|--:|
+    | \u{5E9}\u{5DC}\u{5D5}\u{5DD} | \u{1F469}\u{200D}\u{1F4BB} |
+
+    ***
+
+    <div>html</div> &copy; ~~gone~~ ``two ` ticks`` !["alt"](x.png)
+    """
+
+test "every prefix of a tricky reply can be drawn" {
+    let i: u64 = 0
+    let paragraphs: u64 = 0
+    while i <= TRICKY.len() {
+        if TRICKY.is_char_boundary(i) {
+            let part: view str = TRICKY[0..i]
+            let _ = parse_reply(part)
+            let shown = parse_reply(settle(part))
+            for p in shown {
+                if p.block is .Prose { rich, .. } {
+                    // Spans cover the text in order, without gaps or overlap.
+                    let at: u64 = 0
+                    for s in rich.spans {
+                        assert s.from == at && s.to > s.from
+                        at = s.to
+                    }
+                    assert at == rich.text.len()
+                    paragraphs += 1
+                }
+            }
+        }
+        i += 1
+    }
+    assert paragraphs > TRICKY.len()
+}
+
+/// Every character 10 points wide, except code at 8.
+priv fn flat() -> Widths {
+    let w = Widths { mono: 8.0, wide: 10.0, emoji: 10.0 }
+    for i in 0..96u64 { w.body[i] = 10.0; w.strong[i] = 10.0 }
+    w
+}
+
+priv fn lines_of(text: str, width: f32) -> str {
+    let out = ""
+    for l in wrap(flat(), text, [], BASE_PT, width) {
+        for s in l.segs { out.push(text[s.from..s.to]) }
+        out.push("|")
+    }
+    out
+}
+
+test "lines break at spaces, and inside a word only when it can't fit" {
+    assert lines_of("aa bb cc", 50.0) == "aa bb|cc|"
+    assert lines_of("aa bb cc", 80.0) == "aa bb cc|"
+    assert lines_of("abcdefghij", 40.0) == "abcd|efgh|ij|"
+    assert lines_of("x abcdefghij", 40.0) == "x|abcd|efgh|ij|"
+    assert lines_of("a\n\nb", 40.0) == "a||b|"
+    assert lines_of("", 40.0) == "|"
+    assert lines_of("one-two", 40.0) == "one-|two|"
+    assert lines_of("\u{4E2D}\u{6587}\u{5B57}\u{3002}", 30.0) == "\u{4E2D}\u{6587}|\u{5B57}\u{3002}|"
+    // A family emoji is one character to a reader, so it never splits.
+    let family = "\u{1F469}\u{200D}\u{1F469}\u{200D}\u{1F467}"
+    assert lines_of("$family$family", 10.0) == "$family|$family|"
+    // Narrower than one character still moves forward.
+    assert lines_of("abc", 1.0) == "a|b|c|"
+}
+
+test "the first letter decides the reading direction" {
+    assert is_rtl("\u{5E9}\u{5DC}\u{5D5}\u{5DD} hello")
+    assert is_rtl("123 \u{645}\u{631}")
+    assert !is_rtl("hello \u{5E9}")
+    assert !is_rtl("")
+}
+
+test "wrapped lines fit with the padding of their chips, and codes stay whole" (seed: u64) {
+    let next = seed + 11
+    let faces = [Face.Body, Face.Code, Face.Hidden, Face.Mono]
+    let words = ["very-long-parts/", "a b ", "notes", "x", "(maybe, or) ", "\u{4E2D}\u{6587}"]
+    for _round in 0..40u64 {
+        let r = Rich {}
+        for _s in 0..12u64 {
+            next = std.hash.mix64(next)
+            let face = faces[next % 4]
+            append(mut r, if face is .Hidden { code_of((next % 60000).to_u32()) } else { words[next / 7 % 6].repeat(next / 64 % 6 + 1) }, face)
+        }
+        let width = 90.0 + (next % 300).to_f32()
+        let shown = ""
+        for l in wrap(flat(), r.text, r.spans, BASE_PT, width) {
+            assert room_of(flat(), r, BASE_PT, l.from, before_spaces(r.text, l.from, l.to)) <= width + 0.01
+            for s in l.segs { if s.face is .Hidden { assert r.text[s.from..s.to].starts_with("U+") && s.to - s.from == 6 } }
+            shown.push(r.text[l.from..l.to])
+        }
+        assert shown == r.text
+    }
+}

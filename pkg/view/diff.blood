@@ -1,0 +1,250 @@
+/// Compares a file before and after a change, line by line. What it leaves out is always counted, and
+/// two lines only ever pass for the same after all their bytes have been compared.
+namespace view
+
+@derive(Copy, Eq, Show)
+priv enum Side { Same, Gone, New }
+
+/// One line of the comparison. `from..to` are its bytes with the line break, in the text after the
+/// change, or in the text before it when the line is `Gone`.
+@derive(Copy, Eq, Show)
+priv struct DiffLine { side: Side, from: u64, to: u64 }
+
+/// The lines that change, with a few around them. Everything before and after is the same in both.
+@derive(Eq, Show)
+priv struct Diff {
+    lines: Vec<DiffLine> = []
+    /// Bytes of the part left out before the first line, and where the part after the last one begins.
+    head: u64 = 0
+    tail: u64 = 0
+    added: u64 = 0
+    removed: u64 = 0
+}
+
+/// Unchanged lines shown on each side of a change.
+priv const CONTEXT: u64 = 3
+/// Stretches up to this many pairs of lines are compared pair by pair.
+priv const MOST_PAIRS: u64 = 10_000
+/// How often a stretch is split at lines that occur once. After that it counts as replaced.
+priv const MOST_SPLITS: u64 = 24
+
+priv fn same_bytes(a: [u8], from_a: u64, b: [u8], from_b: u64, len: u64) -> bool { a[from_a..from_a + len] == b[from_b..from_b + len] }
+
+/// Bytes at the start that are the same in both, up to the start of a line.
+priv fn same_start(a: str, b: str) -> u64 {
+    let most = std.num.min<u64>(a.len(), b.len())
+    let at: u64 = 0
+    // Whole blocks first, because nearly all of a long file is usually the same.
+    while at + 1024 <= most && same_bytes(a, at, b, at, 1024) { at += 1024 }
+    while at < most && a.byte(at) == b.byte(at) { at += 1 }
+    if at == a.len() && at == b.len() { return at }
+    while at > 0 && a.byte(at - 1) != '\n' { at -= 1 }
+    at
+}
+
+/// Bytes at the end that are the same in both and begin with a line of their own, leaving out `start`.
+priv fn same_end(a: str, b: str, start: u64) -> u64 {
+    let most = std.num.min<u64>(a.len(), b.len()) - start
+    let (n, m) = (a.len(), b.len())
+    let len: u64 = 0
+    while len + 1024 <= most && same_bytes(a, n - len - 1024, b, m - len - 1024, 1024) { len += 1024 }
+    while len < most && a.byte(n - len - 1) == b.byte(m - len - 1) { len += 1 }
+    while len > 0 && !(starts_line(a, n - len) && starts_line(b, m - len)) { len -= 1 }
+    len
+}
+
+priv fn starts_line(text: str, at: u64) -> bool { at == 0 || text.byte(at - 1) == '\n' }
+
+/// The lines in bytes `from..to`, which must start and end where lines do.
+priv fn lines_in(text: str, from: u64, to: u64, side: Side) -> Vec<DiffLine> {
+    let out: Vec<DiffLine> = []
+    let start = from
+    for i in from..to {
+        if text.byte(i) == '\n' {
+            out.push(DiffLine { side, from: start, to: i + 1 })
+            start = i + 1
+        }
+    }
+    if start < to { out.push(DiffLine { side, from: start, to }) }
+    out
+}
+
+/// The start of the line `count` lines above the one that starts at `at`.
+priv fn lines_above(text: str, at: u64, count: u64) -> u64 {
+    let to = at
+    for _i in 0..count {
+        if to == 0 { break }
+        to -= 1
+        while !starts_line(text, to) { to -= 1 }
+    }
+    to
+}
+
+/// The end of the line `count` lines below the one that ends at `at`.
+priv fn lines_below(text: str, at: u64, count: u64) -> u64 {
+    let to = at
+    for _i in 0..count {
+        while to < text.len() && text.byte(to) != '\n' { to += 1 }
+        if to < text.len() { to += 1 }
+    }
+    to
+}
+
+priv fn count_lines(text: str, from: u64, to: u64) -> u64 {
+    let n: u64 = 0
+    for i in from..to { if text.byte(i) == '\n' { n += 1 } }
+    if to > from && text.byte(to - 1) != '\n' { n += 1 }
+    n
+}
+
+priv fn compare(before: str, after: str) -> Diff {
+    let start = same_start(before, after)
+    let end = same_end(before, after, start)
+    let (old_end, new_end) = (before.len() - end, after.len() - end)
+    let out = Diff {}
+    out.head = lines_above(after, start, CONTEXT)
+    out.tail = lines_below(after, new_end, CONTEXT)
+    let old = lines_in(before, start, old_end, .Gone)
+    let new = lines_in(after, start, new_end, .New)
+    let m = Matcher { old_keys: keys_of(before, old), new_keys: keys_of(after, new) }
+    pair_up(mut m, before, after, old, new, Stretch { old_to: old.len(), new_to: new.len() }, 0)
+    let pairs = move m.pairs
+    for l in lines_in(after, out.head, start, .Same) { out.lines.push(l) }
+    let (i, j) = (0u64, 0u64)
+    for k in 0..pairs.len() + 1 {
+        let (to_i, to_j) = if k < pairs.len() { pairs[k] } else { (old.len(), new.len()) }
+        while i < to_i { out.lines.push(old[i]); i += 1; out.removed += 1 }
+        while j < to_j { out.lines.push(new[j]); j += 1; out.added += 1 }
+        if k < pairs.len() {
+            out.lines.push(DiffLine { side: .Same, ..new[j] })
+            i += 1
+            j += 1
+        }
+    }
+    for l in lines_in(after, new_end, out.tail, .Same) { out.lines.push(l) }
+    out
+}
+
+/// Finds which old lines are kept as which new lines. `pairs` rise on both sides.
+priv struct Matcher { old_keys: Vec<u64>, new_keys: Vec<u64>, pairs: Vec<(u64, u64)> = [] }
+
+/// Old lines `old_from..old_to` and new lines `new_from..new_to`.
+@derive(Copy)
+priv struct Stretch { old_from: u64 = 0, old_to: u64, new_from: u64 = 0, new_to: u64 }
+
+priv fn key_of(bytes: [u8], from: u64, to: u64) -> u64 { std.hash.wyhash(bytes[from..to], 0) }
+
+priv fn keys_of(text: str, lines: Vec<DiffLine>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for l in lines { out.push(key_of(text, l.from, l.to)) }
+    out
+}
+
+priv fn pair_up(mut m: Matcher, before: str, after: str, old: Vec<DiffLine>, new: Vec<DiffLine>, all: Stretch, depth: u64) {
+    let r = all
+    while r.old_from < r.old_to && r.new_from < r.new_to && alike(m, before, after, old, new, r.old_from, r.new_from) {
+        m.pairs.push((r.old_from, r.new_from))
+        r.old_from += 1
+        r.new_from += 1
+    }
+    let end: u64 = 0
+    while r.old_from < r.old_to && r.new_from < r.new_to && alike(m, before, after, old, new, r.old_to - 1, r.new_to - 1) {
+        r.old_to -= 1
+        r.new_to -= 1
+        end += 1
+    }
+    let (rows, cols) = (r.old_to - r.old_from, r.new_to - r.new_from)
+    if rows > 0 && cols > 0 {
+        if rows * cols <= MOST_PAIRS { pair_all(mut m, before, after, old, new, r) } else if depth < MOST_SPLITS {
+            let (i, j) = (r.old_from, r.new_from)
+            for (a, b) in anchors(m, before, after, old, new, r) {
+                pair_up(mut m, before, after, old, new, Stretch { old_from: i, old_to: a, new_from: j, new_to: b }, depth + 1)
+                m.pairs.push((a, b))
+                i = a + 1
+                j = b + 1
+            }
+            if i > r.old_from { pair_up(mut m, before, after, old, new, Stretch { old_from: i, old_to: r.old_to, new_from: j, new_to: r.new_to }, depth + 1) }
+        }
+    }
+    for k in 0..end { m.pairs.push((r.old_to + k, r.new_to + k)) }
+}
+
+/// Whether an old and a new line are the same, byte by byte.
+priv fn alike(m: Matcher, before: str, after: str, old: Vec<DiffLine>, new: Vec<DiffLine>, i: u64, j: u64) -> bool {
+    let len = old[i].to - old[i].from
+    m.old_keys[i] == m.new_keys[j] && len == new[j].to - new[j].from && same_bytes(before, old[i].from, after, new[j].from, len)
+}
+
+/// Pairs up as many lines of a short stretch as can keep their order.
+priv fn pair_all(mut m: Matcher, before: str, after: str, old: Vec<DiffLine>, new: Vec<DiffLine>, r: Stretch) {
+    let (rows, cols) = (r.old_to - r.old_from, r.new_to - r.new_from)
+    let wide = cols + 1
+    // The most pairs that the lines from `i` and `j` on can make, for every `i` and `j`.
+    let best: Vec<u32> = Vec.filled<u32>((rows + 1) * wide, 0u32)
+    for up in 0..rows {
+        let i = rows - 1 - up
+        for left in 0..cols {
+            let j = cols - 1 - left
+            best[i * wide + j] = if alike(m, before, after, old, new, r.old_from + i, r.new_from + j) { best[(i + 1) * wide + j + 1] + 1 } else {
+                std.num.max<u32>(best[(i + 1) * wide + j], best[i * wide + j + 1])
+            }
+        }
+    }
+    let (i, j) = (0u64, 0u64)
+    while i < rows && j < cols {
+        if alike(m, before, after, old, new, r.old_from + i, r.new_from + j) {
+            m.pairs.push((r.old_from + i, r.new_from + j))
+            i += 1
+            j += 1
+        } else if best[(i + 1) * wide + j] >= best[i * wide + j + 1] { i += 1 } else { j += 1 }
+    }
+}
+
+/// How often a line occurs in each text, and where it was last seen.
+@derive(Copy)
+priv struct Uses { old: u64 = 0, new: u64 = 0, old_at: u64 = 0, new_at: u64 = 0 }
+
+/// Lines that occur exactly once in both stretches, as many as keep their order.
+priv fn anchors(m: Matcher, before: str, after: str, old: Vec<DiffLine>, new: Vec<DiffLine>, r: Stretch) -> Vec<(u64, u64)> {
+    let uses = Map.new<u64, Uses>()
+    for i in r.old_from..r.old_to {
+        let u = uses.lookup(m.old_keys[i]) ?? Uses {}
+        uses.insert(m.old_keys[i], Uses { old: u.old + 1, old_at: i, ..u })
+    }
+    for j in r.new_from..r.new_to {
+        let .Some(u) = uses.lookup(m.new_keys[j]) else { continue }
+        uses.insert(m.new_keys[j], Uses { new: u.new + 1, new_at: j, ..u })
+    }
+    let once: Vec<(u64, u64)> = []
+    for i in r.old_from..r.old_to {
+        let u = uses.lookup(m.old_keys[i]) ?? Uses {}
+        if u.old == 1 && u.new == 1 && alike(m, before, after, old, new, i, u.new_at) { once.push((i, u.new_at)) }
+    }
+    rising(once)
+}
+
+/// The longest run of pairs whose second numbers rise too. The first numbers already do.
+priv fn rising(all: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    // `ends[n]` is the pair that ends the run of `n + 1` pairs with the lowest second number.
+    let ends: Vec<u64> = []
+    let prior: Vec<u64> = []
+    for k in 0..all.len() {
+        let (low, high) = (0u64, ends.len())
+        while low < high {
+            let mid = (low + high) / 2
+            if all[ends[mid]].1 < all[k].1 { low = mid + 1 } else { high = mid }
+        }
+        prior.push(if low > 0 { ends[low - 1] } else { all.len() })
+        if low == ends.len() { ends.push(k) } else { ends[low] = k }
+    }
+    let back: Vec<(u64, u64)> = []
+    if ends.is_empty() { return back }
+    let at = ends[ends.len() - 1]
+    while at < all.len() {
+        back.push(all[at])
+        at = prior[at]
+    }
+    let out: Vec<(u64, u64)> = []
+    for k in 0..back.len() { out.push(back[back.len() - 1 - k]) }
+    out
+}

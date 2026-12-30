@@ -1,0 +1,227 @@
+/// Problems a checker found in the window, each kept as the behaviour a user should see.
+namespace view
+
+priv fn tell(mut w: ui.Scene<view.Msg>, mut d: Desk, ev: ui.Input) {
+    w.input_with(mut d, ev, desk_draw, desk_on)
+    show(mut w, d)
+}
+
+/// A window whose composer has the cursor.
+priv fn writing(mut d: Desk) -> ui.Scene<view.Msg> {
+    let w = open_scene(d)
+    tell(mut w, mut d, .Focus { id: view.composer_id() })
+    d.sent.clear()
+    w
+}
+
+test "pasted lines keep their line breaks" {
+    let d = a_desk()
+    let w = writing(mut d)
+    tell(mut w, mut d, .Commit { text: "def f():\n    return 1" })
+    assert d.s.composer.value == "def f():\n    return 1"
+}
+
+test "Shift and Enter makes a new line and does not send" {
+    let d = a_desk()
+    let w = writing(mut d)
+    tell(mut w, mut d, .Commit { text: "one" })
+    press(mut w, mut d, .Enter, ui.Mods { shift: true })
+    assert d.s.composer.value == "one\n"
+    tell(mut w, mut d, .Commit { text: "two" })
+    assert d.s.composer.value == "one\ntwo"
+    d.sent.clear()
+    press(mut w, mut d, .Enter, ui.Mods {})
+    assert d.sent == ["send"]
+}
+
+test "Show all keeps the thing that was clicked where it was" {
+    let d = a_desk()
+    for i in 0..60u64 { d.s.conversations[0].messages[1].reasoning.push("Step $i of the thinking.\n") }
+    for i in 0..10u64 { d.s.conversations[0].messages[1].text.push("\n\nParagraph $i.") }
+    let w = open_scene(d)
+    let toggle = piece_id(1, 0).child("thoughts").child("inner").child("head").child("toggle")
+    let was = top_of(w, toggle)
+    assert was > 0.0
+    assert click(mut w, mut d, toggle)
+    assert top_of(w, toggle) == was
+    assert click(mut w, mut d, toggle)
+    assert d.sent == ["reasoning 1", "reasoning 1"]
+}
+
+test "a keycap emoji takes the room of an emoji, so it can't cover the next word" {
+    let w = flat()
+    w.emoji = 21.0
+    assert advance(w, "1\u{FE0F}\u{20E3} turn", 0, .Body) == 21.0
+    assert advance(w, "#\u{20E3}", 0, .Strong) == 21.0
+    assert advance(w, "\u{2122}\u{FE0F}", 0, .Body) == 21.0
+    assert advance(w, "1 turn", 0, .Body) == 10.0
+}
+
+test "struck text is marked as struck" {
+    assert outline("~~$50~~ $40") == "P:~($50)( $40)|"
+    assert outline("a ~~**b** c~~") == "P:(a )~b(b)~( c)|"
+}
+
+test "a list's numbers have room for their widest one" {
+    let d = a_desk()
+    let text = "8. item\n9. item\n\nThen:\n\n"
+    for i in 97..104u64 { text.push("$i. item\n") }
+    d.s.conversations[0].messages[1].text = move text
+    let w = open_scene(d)
+    let last: f32 = 0.0
+    // A marker's box shrinks when its margin is too narrow, and the number is cut off.
+    for i in [0u64, 3, 6] {
+        let row = piece_id(1, i).child("nested")
+        let .Some(gutter) = w.rect_of(row.child("gutter")) else { assert false; return }
+        let .Some(mark) = w.rect_of(row.child("gutter").child("marker")) else { assert false; return }
+        assert mark.x >= gutter.x && mark.x + mark.w <= gutter.x + gutter.w - 8.0
+        assert mark.w >= last + 6.0
+        last = mark.w
+    }
+}
+
+test "the model list doesn't promise a context length the app doesn't use" {
+    assert model_facts(a_model("A", .Ready)) == "Q4_K_M  \u{00B7}  400 MB"
+}
+
+test "Tab reaches the conversation, and the arrows, Home and End scroll it there" {
+    let d = long_desk()
+    let w = open_scene(d)
+    let chat = window_id().child("main").child("transcript")
+    let found = false
+    for _i in 0..120u64 {
+        press(mut w, mut d, .Tab, ui.Mods {})
+        if w.focused() == chat { found = true; break }
+    }
+    assert found
+    press(mut w, mut d, .Up, ui.Mods {})
+    assert d.sent == ["scroll"]
+    press(mut w, mut d, .Home, ui.Mods {})
+    assert w.rect_of(piece_id(0, 0)) is .Some(_)
+    press(mut w, mut d, .End, ui.Mods {})
+    assert d.s.scroll == view.Scroll.Bottom
+    press(mut w, mut d, .Tab, ui.Mods {})
+    assert w.focused() != chat
+}
+
+test "a click on the conversation leaves the cursor in the composer" {
+    let d = long_desk()
+    let w = writing(mut d)
+    tell(mut w, mut d, .Down { x: 640.0, y: 300.0 })
+    tell(mut w, mut d, .Up { x: 640.0, y: 300.0 })
+    assert w.focused() == view.composer_id() && d.s.composer.focused
+}
+
+test "Enter on the shade beside a sheet closes it" {
+    let d = a_desk()
+    d.s.sheet = .Models
+    let w = open_scene(d)
+    press(mut w, mut d, .Tab, ui.Mods {})
+    assert w.focused() == ui.key("root").child("shade")
+    press(mut w, mut d, .Enter, ui.Mods {})
+    assert d.sent == ["close"]
+}
+
+/// A table with `cols` columns and one row, whose words are `head` and `cell` with a number.
+priv fn numbered_table(cols: u64, head: str, cell: str) -> str {
+    let (one, rule, two) = ("|", "|", "|")
+    for c in 0..cols {
+        one.push(" $head$c |")
+        rule.push("---|")
+        two.push(" $cell$c |")
+    }
+    "$one\n$rule\n$two"
+}
+
+test "every word of a wide table is on screen, whole, and inside the conversation" {
+    for cols in [3u64, 6, 14, 40] {
+        for width in [760.0f32, 1080.0] {
+            for listed in [false, true] {
+                let d = a_desk()
+                let table = numbered_table(cols, "Heading", "value")
+                d.s.conversations[0].messages[1].text = if listed { "- item\n\n  ${table.replace("\n", "\n  ")}" } else { move table }
+                let w = ui.Scene.open<view.Msg>(64, width, 4000.0)
+                w.prefer(.Instant)
+                show(mut w, d)
+                let .Some(all) = w.rect_of(rows_id()) else { assert false; return }
+                let piece = if listed { piece_id(1, 1).child("nested").child("inner") } else { piece_id(1, 0) }
+                let seen: u64 = 0
+                for r in 0..41u64 {
+                    for c in 0..41u64 {
+                        let cell = piece.child("table").index(r).index(c)
+                        let .Some(at) = w.rect_of(cell) else { continue }
+                        let .Some(word) = w.rect_of(cell.child("lines").index(0).child("s0")) else { assert false; return }
+                        assert word.x >= at.x && word.x + word.w <= at.x + at.w
+                        assert at.x + at.w <= all.x + all.w - 28.0
+                        // One line for each: no word was broken.
+                        assert w.rect_of(cell.child("lines").index(1)) is .None
+                        seen += 1
+                    }
+                }
+                assert seen == 2 * cols
+            }
+        }
+    }
+}
+
+/// Whether the widths are these, give or take the point that rounding down loses.
+priv fn fits(natural: Vec<f32>, least: Vec<f32>, width: f32, wanted: Vec<f32>) -> bool {
+    let out = fit_columns(natural, least, width)
+    for i in 0..wanted.len() { if out[i] > wanted[i] || out[i] < wanted[i] - 1.0 { return false } }
+    out.len() == wanted.len()
+}
+
+test "narrow columns get what they need and wide ones share the rest" {
+    assert fits([60.0, 900.0, 80.0], [60.0, 164.0, 80.0], 400.0, [60.0, 260.0, 80.0])
+    assert fits([300.0, 300.0], [96.0, 96.0], 400.0, [200.0, 200.0])
+    assert fits([500.0, 90.0, 500.0], [280.0, 90.0, 96.0], 500.0, [280.0, 90.0, 130.0])
+    assert fits([50.0, 60.0], [50.0, 60.0], 400.0, [50.0, 60.0])
+}
+
+test "marks that hide a name's real ending are taken out" {
+    assert one_line("safe\u{202E}fdp.exe") == "safefdp.exe"
+    assert one_line("\u{2067}a\u{2069}\u{200F} b\u{200E}") == "a b"
+    assert one_line("\u{5E9}\u{5DC}\u{5D5}\u{5DD} caf\u{E9}") == "\u{5E9}\u{5DC}\u{5D5}\u{5DD} caf\u{E9}"
+}
+
+test "a notice too long for the window can be copied whole" {
+    let d = a_desk()
+    let part = "It printed a long message that explains very little. "
+    d.s.notice = std.text.trim(part.repeat(60))
+    let w = open_scene(d)
+    let notice = window_id().child("main").child("composer").child("notice")
+    assert click(mut w, mut d, notice.child("copy"))
+    assert d.sent == ["copy ${d.s.notice}"]
+    d.s.notice = "Short."
+    show(mut w, d)
+    assert w.rect_of(notice.child("copy")) is .None
+}
+
+/// How light a colour is, from 0 to 1, the way WCAG counts it. `ui.Color` holds linear light.
+priv fn lightness(c: ui.Color) -> f32 { 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b }
+
+priv fn stands_out(a: ui.Color, b: ui.Color, least: f32) -> bool {
+    let (x, y) = (lightness(a), lightness(b))
+    (std.num.max<f32>(x, y) + 0.05) / (std.num.min<f32>(x, y) + 0.05) >= least
+}
+
+test "small text can be read on every background, and the keyboard's line can be seen" {
+    for back in [c_bg(), c_side(), c_panel(), c_well(), c_hover(), c_press(), c_chosen()] {
+        assert stands_out(c_faint(), back, 4.5) && stands_out(c_muted(), back, 4.5)
+        assert stands_out(c_rose(), back, 3.0)
+    }
+    assert stands_out(c_text(), c_accent(), 3.0) && stands_out(c_faint(), c_line(), 3.0)
+}
+
+test "right to left text keeps its spaces beside bold and struck words" {
+    let d = a_desk()
+    d.s.conversations[0].messages[1].text = "\u{5E9}\u{5DC}\u{5D5}\u{5DD} ~~\u{5E2}\u{5D5}\u{5DC}\u{5DD}~~ **\u{5D8}\u{5D5}\u{5D1}** \u{5DE}\u{5D0}\u{5D5}\u{5D3}"
+    let w = open_scene(d)
+    let line = piece_id(1, 0).child("lines").index(0)
+    // Numbered from the left: the last words, the bold word, a space, the struck word, the first word.
+    let .Some(first) = w.rect_of(line.child("s4")) else { assert false; return }
+    let .Some(second) = w.rect_of(line.child("s3")) else { assert false; return }
+    let .Some(third) = w.rect_of(line.child("s1")) else { assert false; return }
+    assert first.x - (second.x + second.w) >= 3.5 && first.x - (second.x + second.w) <= 5.0
+    assert second.x - (third.x + third.w) >= 3.5 && second.x - (third.x + third.w) <= 5.0
+}

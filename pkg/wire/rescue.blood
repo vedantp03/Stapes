@@ -1,0 +1,160 @@
+/// Tool requests that a small model wrote in slightly the wrong form. The engine passes those on as
+/// text, so without this the user would see raw JSON and nothing would happen.
+///
+/// An answer can also be about such requests, so only what can't be anything else counts: a readable call
+/// to a tool that exists, on lines of its own and outside code blocks. A reply that is only a request in tags,
+/// but in broken JSON, is sent back to the model. All other text stays as it is.
+namespace wire
+
+priv const OPENERS: [str; 2] = ["<tool_call>", "<tools>"]
+priv const CLOSERS: [str; 2] = ["</tool_call>", "</tools>"]
+/// What the model hears about a request in broken JSON. The user can read it too.
+priv const BROKEN_CALL: str = "The request could not be read, so nothing was done. Send it again as one valid JSON object with \"name\" and \"arguments\", and escape quotes, backslashes and line breaks inside the text."
+
+/// A reply with the tool requests taken out of its text.
+pub struct Rescued {
+    /// What the model said besides the requests.
+    pub text: str
+    pub calls: Vec<domain.ToolCall>
+}
+
+/// The requests for one of `tools` in a finished reply's text, or `.None` when it holds none. One in broken JSON
+/// comes back as `.Failed`, and is not to be run. `taken` is how many calls the message has already, so that the
+/// new ones get names of their own.
+pub fn calls_in_text(text: str, tools: [str], taken: u64) -> Option<wire.Rescued> {
+    if read_call(text, tools, taken) is .Some(only) { return .Some(wire.Rescued { text: "", calls: [only] }) }
+    let calls: Vec<domain.ToolCall> = []
+    let kept = ""
+    let fence = ""
+    let at: u64 = 0
+    while at < text.len() {
+        if fence.is_empty() && request_at(text, at) is .Some((object, end)) {
+            if read_call(object, tools, taken + calls.len()) is .Some(call) {
+                calls.push(call)
+                at = end
+                continue
+            }
+        }
+        let next = std.num.min((text.find_from("\n", at) ?? text.len()) + 1, text.len())
+        fence = fence_after(text[at..next], fence)
+        kept.push(text[at..next])
+        at = next
+    }
+    if calls.is_empty() { return broken_call(text, tools, taken) }
+    .Some(wire.Rescued { text: kept.trim().clone(), calls })
+}
+
+/// A reply that is nothing but one request for one of `tools` in broken JSON, as a call that has failed already.
+/// Such a mistake can be in the text of a file, so what the model meant is never guessed.
+priv fn broken_call(text: str, tools: [str], taken: u64) -> Option<wire.Rescued> {
+    let reply = text.trim()
+    let end = reply.len()
+    for closer in CLOSERS { if reply.ends_with(closer) { end = reply.len() - closer.len(); break } }
+    for opener in OPENERS {
+        if !reply.starts_with(opener) { continue }
+        let rest = reply[opener.len()..end].trim_start()
+        // Another tag means more than one request, or an answer about them.
+        if OPENERS.any({ mark => rest.contains(mark) }) || CLOSERS.any({ mark => rest.contains(mark) }) { return .None }
+        let object = std.json.Cursor.new(rest)
+        if (try object.skip_value()) is .Ok(_) {
+            let end_of_object = object.offset()
+            if !has_stray_close(rest[end_of_object..]) || read_call(rest[..end_of_object], tools, taken) is .None { return .None }
+        }
+        let .Some(named) = after(rest, ["{", "\"name\"", ":"]) else { return .None }
+        for tool in tools {
+            let .Some(more) = after(named, ["\"$tool\""]) else { continue }
+            // With a description it says what the tool is, and doesn't call it.
+            if after(more, [",", "\"description\""]) is .Some(_) { return .None }
+            return .Some(wire.Rescued { text: "", calls: [domain.ToolCall { id: "rescued_$taken", name: tool.clone(), arguments: "{}", state: .Failed, result: BROKEN_CALL }] })
+        }
+    }
+    .None
+}
+
+/// What follows `parts` at the start of `text`, with any space between them.
+priv fn after(text: str, parts: [str]) -> Option<str> {
+    let at: u64 = 0
+    for part in parts {
+        if !text[at..].starts_with(part) { return .None }
+        at = text.len() - text[at + part.len()..].trim_start().len()
+    }
+    .Some(text[at..].clone())
+}
+
+priv fn has_stray_close(text: str) -> bool {
+    let rest = text.trim_start()
+    rest.starts_with("}") || rest.starts_with("]")
+}
+
+/// The object of a request whose lines begin at `at`, and where they end. Small models mix up the closing
+/// tags or leave them out.
+priv fn request_at(text: str, at: u64) -> Option<(str, u64)> {
+    for opener in OPENERS {
+        if !text[at..].starts_with(opener) { continue }
+        let from = at + opener.len()
+        let object = std.json.Cursor.new(text[from..])
+        object.skip_value() catch { std.json.Bad { .. } => return .None }
+        let to = from + object.offset()
+        if has_stray_close(text[to..]) { return .None }
+        let end = to
+        let rest = text[to..].trim_start()
+        for closer in CLOSERS { if rest.starts_with(closer) { end = text.len() - rest.len() + closer.len() } }
+        let line_end = text.find_from("\n", end) ?? text.len()
+        return if text[end..line_end].trim().is_empty() { .Some((text[from..to].clone(), line_end)) } else { .None }
+    }
+    .None
+}
+
+/// The marks of the code block that is open after `line`, or "", with a ">" in front for every quote it is in.
+/// `open` are those of the one open before it.
+priv fn fence_after(line: str, open: str) -> str {
+    let text = line.trim()
+    let quotes = ""
+    loop {
+        let quote = text.starts_with(">")
+        // In a code block a list mark is only text.
+        let mark = if quote { 1 } else if open.is_empty() { list_mark(text) } else { 0 }
+        if mark == 0 { break }
+        if quote { quotes.push(">") }
+        text = text[mark..].trim_start()
+    }
+    if !text.starts_with("```") && !text.starts_with("~~~") { return open.clone() }
+    let run: u64 = 0
+    while run < text.len() && text.byte(run) == text.byte(0) { run += 1 }
+    let rest = text[run..]
+    if open.is_empty() { return if text.starts_with("`") && rest.contains("`") { "" } else { "$quotes${text[..run]}" } }
+    if rest.is_empty() && "$quotes$text".starts_with(open) { "" } else { open.clone() }
+}
+
+/// The length of the list mark that `text` begins with, such as "-" or "12.", or 0.
+priv fn list_mark(text: str) -> u64 {
+    let n: u64 = 0
+    while n < text.len() && text.byte(n) >= '0' && text.byte(n) <= '9' { n += 1 }
+    if n + 1 >= text.len() || (text.byte(n + 1) != ' ' && text.byte(n + 1) != '\t') { return 0 }
+    let b = text.byte(n)
+    let is_mark = if n == 0 { b == '-' || b == '*' || b == '+' } else { b == '.' || b == ')' }
+    if is_mark { n + 1 } else { 0 }
+}
+
+priv fn read_call(text: str, tools: [str], n: u64) -> Option<domain.ToolCall> {
+    let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .None }
+    let .Some(name) = (v.get_view("name") ?? return .None).as_str() else { return .None }
+    // With a description it says what the tool is, and doesn't call it.
+    if !tools.any({ t => t == name }) || v.get_view("description") is .Some(_) { return .None }
+    // Llama models say "parameters".
+    let key = if v.get_view("arguments") is .Some(_) { "arguments" } else { "parameters" }
+    let .Some(args) = v.get_view(key) else { return .None }
+    if !are_arguments(args) { return .None }
+    .Some(domain.ToolCall { id: "rescued_$n", name, arguments: args.encode() })
+}
+
+/// Whether `args` gives arguments and doesn't describe them. Every argument of every tool is text, and one that
+/// only says "string" or "object" names a type.
+priv fn are_arguments(args: std.json.Value) -> bool {
+    let .Object { values, .. } = args else { return false }
+    for i in 0..values.len() {
+        let .Some(text) = values.get(i).as_str_view() else { return false }
+        if text == "string" || text == "object" { return false }
+    }
+    true
+}

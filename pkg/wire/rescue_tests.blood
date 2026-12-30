@@ -1,0 +1,105 @@
+namespace wire
+
+const TOOLS: [str; 3] = ["list_files", "read_file", "write_file"]
+const READ_A: str = "{\"name\": \"read_file\", \"arguments\": {\"path\": \"a.txt\"}}"
+/// What a tool is, without a description.
+const READ_SCHEMA: str = "{\"name\":\"read_file\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}"
+/// The same in short.
+const READ_SHORT: str = "{\"name\":\"read_file\",\"parameters\":{\"path\":{\"type\":\"string\"}}}"
+const READ_SHORTEST: str = "{\"name\":\"read_file\",\"parameters\":{\"path\":\"string\"}}"
+
+test "requests in the wrong tags are still understood" {
+    // The first and the last were seen from Qwen3 0.6B.
+    for text in ["<tools>\n$READ_A\n</tool_call>", "<tool_call>$READ_A</tool_call>", "<tool_call>\n$READ_A", READ_A.replace("arguments", "parameters"), READ_A.clone()] {
+        let .Some(got) = wire.calls_in_text(text, TOOLS, 2) else { fail NotFound {} }
+        assert got.text == "" && got.calls.len() == 1
+        assert got.calls[0].name == "read_file" && got.calls[0].state == .Pending && got.calls[0].id == "rescued_2"
+        assert std.json.Cursor.new(got.calls[0].arguments).field("path")?.as_str()? == "a.txt"
+    }
+}
+
+test "several requests keep their order, and all other text stays, also a request that can't be read" {
+    // The quote after the text is missing, as seen from Qwen3 0.6B.
+    let bad = "<tool_call>\n{\"name\": \"write_file\", \"arguments\": {\"path\": \"g.py\", \"content\": \"x'}}\n</tool_call>"
+    let text = "First:\n```\nls\n```\n<tool_call>{\"name\":\"list_files\",\"arguments\":{}}</tool_call>\n$bad\n<tool_call>\n$READ_A\n</tool_call>\nThat is all."
+    let .Some(got) = wire.calls_in_text(text, TOOLS, 0) else { fail NotFound {} }
+    assert [c.name.clone() for c in got.calls] == ["list_files", "read_file"]
+    assert [c.id.clone() for c in got.calls] == ["rescued_0", "rescued_1"]
+    assert got.text.starts_with("First:\n```\nls\n```\n") && got.text.contains(bad) && got.text.ends_with("\nThat is all.")
+    assert !got.text.contains("list_files") && !got.text.contains("read_file")
+}
+
+test "a reply that is only a request that can't be read becomes a failed call that says why" {
+    // A backslash that JSON doesn't know, as seen from Qwen3 4B, and a missing quote, as seen from Qwen3 0.6B.
+    let slash = "{\"name\": \"write_file\", \"arguments\": {\"path\": \"README.md\", \"content\": \"```bash\\python tip.py```\"}}"
+    let quote = "{\"name\": \"write_file\", \"arguments\": {\"path\": \"g.py\", \"content\": \"x'}}"
+    // The word "description" in the text of a file is not a description of the tool.
+    let package = "{\"name\": \"write_file\", \"arguments\": {\"path\": \"package.json\", \"content\": \"{\"description\": \"x\"}\"}}"
+    // One closing brace too many, at the end, on a line of its own and before the end.
+    let write = "{\"name\": \"write_file\", \"arguments\": {\"path\": \"a.py\", \"content\": \"x\"}}"
+    for bad in [slash, quote, package, "$write}", "$write\n}", "$write}, \"mode\": \"w\"}", "$write]", "{\"name\":\"write_file\", oops}", "{ \"name\" : \"write_file\", \"argu"] {
+        for text in ["<tool_call>\n$bad\n</tool_call>", "\n<tools>$bad</tool_call>\n", "<tool_call>$bad"] {
+            let .Some(got) = wire.calls_in_text(text, TOOLS, 2) else { fail NotFound {} }
+            assert got.text == "" && got.calls.len() == 1
+            let call = got.calls[0]
+            assert call.name == "write_file" && call.id == "rescued_2" && call.arguments == "{}"
+            assert call.state == .Failed && call.result.contains("nothing was done") && call.result.contains("Send it again")
+        }
+    }
+}
+
+test "ordinary answers are left alone" {
+    for text in [
+        "", "Hello.", "Put it between <tools> and </tools> in the file.", "{\"name\": \"Sam\", \"age\": 3}", "Use {braces}.", "<tool_call> is a tag."
+        // What a tool is, written as JSON.
+        "{\"name\":\"get_weather\",\"description\":\"The weather in a city.\",\"parameters\":{\"type\":\"object\"}}"
+        "{\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\"}}"
+        "{\"name\":\"read_file\",\"description\":\"Read a text file.\",\"parameters\":{\"type\":\"object\"}}"
+        "<tools>\n{\"name\":\"read_file\",\"description\":\"Read a text file.\",\"parameters\":{\"type\":\"object\"}}\n</tools>"
+        READ_SCHEMA.clone(), "<tools>\n$READ_SCHEMA\n</tools>", "<tools>$READ_SCHEMA</tools>", READ_SCHEMA.replace("parameters", "arguments")
+        "{\"name\":\"list_files\",\"parameters\":{\"type\":\"object\"}}", "{\"name\":\"list_files\",\"arguments\":{\"properties\":{}}}"
+        READ_SHORT.clone(), "<tools>\n$READ_SHORT\n</tools>", READ_SHORT.replace("parameters", "arguments"), "<tools>\n${READ_SHORT.replace("parameters", "arguments")}\n</tools>"
+        READ_SHORTEST.clone(), "<tools>\n$READ_SHORTEST\n</tools>", READ_SHORTEST.replace("parameters", "arguments"), "<tools>\n${READ_SHORTEST.replace("parameters", "arguments")}\n</tools>"
+        // One value that is not text is enough.
+        "{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.txt\",\"required\":true}}", "{\"name\":\"read_file\",\"arguments\":{\"path\":[\"a.txt\"]}}", "{\"name\":\"list_files\",\"arguments\":{\"path\":null}}"
+        "<tool_call>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Rome\"}}</tool_call>"
+        // A chat template and JSX.
+        "<tools>{{ tools | tojson }}</tools>", "The template:\n<tools>\n{{ tools | tojson }}\n</tools>", "<tools>{items}</tools>", "return (\n<tools>\n{items}\n</tools>\n)"
+        // A request that is quoted in a sentence.
+        "The model writes <tool_call>$READ_A</tool_call> to read a file.", "<tool_call>$READ_A</tool_call> reads a file.", "It writes\n<tool_call>$READ_A</tool_call> to read a file."
+        "- <tool_call>$READ_A</tool_call>", "> <tool_call>$READ_A</tool_call>", "`<tool_call>$READ_A</tool_call>`"
+        // A request in the second code block, after one in a list.
+        "1. ```sh\n   npm test\n   ```\n\nThe model writes:\n```\n<tool_call>$READ_A</tool_call>\n```"
+        // Requests that can't be read.
+        "<tool_call>{bad}</tool_call>", "<tool_call>{\"name\": \"read_file\", \"arguments\": \"a.txt\"}</tool_call>", "<tool_call>{\"name\": \"get_weather\", \"argu", "<tool_call>{\"argu"
+        // More than one, or a broken description of a tool.
+        "<tool_call>{\"name\": \"read_file\", \"arguments\": {path}}</tool_call> reads a file, and <tool_call>{\"name\": \"write_file\", \"arguments\": {path}}</tool_call>"
+        "<tool_call>{\"name\": \"read_file\", oops}</tool_call>\n<tool_call>{\"name\": \"list_files\", oops}</tool_call>", "<tool_call>{\"name\": \"read_file\", oops}\n<tool_call>{\"name\": \"list_files\", oops}"
+        "<tools>\n{\"name\": \"read_file\", \"description\": \"Read a text file.\", \"parameters\": {path}}\n</tools>"
+        // Whole objects one after another, a description with a brace too many, and other text after a request.
+        "<tools>\n$READ_SCHEMA\n$READ_SCHEMA\n</tools>", "<tools>$READ_SCHEMA$READ_SCHEMA</tools>", "<tool_call>$READ_A$READ_A</tool_call>", "<tool_call>$READ_A, $READ_A</tool_call>"
+        "<tools>\n$READ_SCHEMA}\n</tools>", "<tools>$READ_SHORT}</tools>", "<tool_call>$READ_A, \"mode\": \"w\"}</tool_call>", "First:\n<tool_call>\n$READ_A\n}\n</tool_call>"
+        "It begins <tool_call>{\"name\": \"read_file\", \"argu", "<tool_call>{\"name\": \"read_file\", oops}</tool_call> has a mistake.", "{\"name\": \"read_file\", \"argu"
+    ] {
+        for shown in [text.clone(), "```\n$text\n```", "Like this:\n\n~~~xml\n$text\n~~~\n\nDone."] {
+            std.test.assert_eq(shown, wire.calls_in_text(shown, TOOLS, 0) is .None, true)
+        }
+    }
+}
+
+test "a request in a code block is an example" {
+    let example = "<tool_call>\n$READ_A\n</tool_call>"
+    for text in [
+        "```\n$example\n```", "It looks like this:\n```xml\n$example\n```\nThat reads a file.", "~~~\n$example\n~~~", "  ```\n$example\n  ```"
+        // The block goes on after shorter marks, other marks, and marks with a word behind them.
+        "````\n```\n$example\n```\n````", "```\n~~~\n$example\n```", "```\n```xml\n$example\n```"
+        // The same after marks that belong to a list or a quote inside it.
+        "```\n- ```\n$example\n```", "```\n> ```\n$example\n```", "- > ```sh\n  > npm test\n  > ```\n\n```\n$example\n```"
+        // Three marks in a sentence don't open a block, so the next ones do.
+        "```a``` is code.\n```\n$example\n```", "```\n$example"
+    ] { std.test.assert_eq(text, wire.calls_in_text(text, TOOLS, 0) is .None, true) }
+    for block in ["```\n$example\n```", "1. ```sh\n   ls\n   ```", "- a\n  * ~~~\n    ls\n    ~~~", "> ```\n> ls\n> ```"] {
+        let .Some(got) = wire.calls_in_text("$block\n$example", TOOLS, 0) else { fail NotFound {} }
+        assert got.calls.len() == 1 && got.text == block
+    }
+}

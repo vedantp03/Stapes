@@ -1,0 +1,109 @@
+/// Under the transcript: the notice line, then the field with Send or Stop.
+namespace view
+
+/// Space above and below the words, inside the composer's border.
+priv const BAR_PAD: f32 = 9.0
+/// Keeps the words' background off the border.
+priv const BAR_EDGE: f32 = 2.0
+priv const THINK_W: f32 = 80.0
+priv const COMPOSER_PAD: f32 = 16.0
+/// Clear space between the transcript and what is under it.
+priv const COMPOSER_GAP: f32 = 10.0
+priv const NOTICE_LINE: f32 = 18.0
+
+/// Lines of the notice, wrapped to the composer's width.
+priv struct Notice { text: str, lines: Vec<Line> }
+
+/// A long notice may take a third of the window. Copy gives the rest.
+priv fn wrap_notice(mut v: ui.View<view.Msg>, said: str, width: f32) -> Option<Notice> {
+    let text = one_line(said)
+    if text.is_empty() { return .None }
+    let w = measure_widths(mut v)
+    learn(mut w, mut v, text)
+    let lines = wrap(w, text, [], UI_PT, width - 116.0)
+    let most = std.num.max<f32>(v.height() / 3.0 / NOTICE_LINE, 4.0).to_u64()
+    .Some(Notice { lines: first_lines(move lines, text, most), text: move text })
+}
+
+priv fn notice_height(n: Option<Notice>) -> f32 {
+    if n is .Some(note) { height_of(note.lines, NOTICE_LINE) + 18.0 + 8.0 } else { 0.0 }
+}
+
+/// Whether pressing Send would do something.
+priv fn can_send(s: view.State) -> bool { !s.replying && !std.text.trim_view(s.composer.value).is_empty() }
+
+/// What the empty field says.
+priv fn prompt_of(s: view.State) -> str {
+    if chosen_model(s) is .Some(i) { "Message ${model_name(s.models[i])}" } else if count_ready(s) > 0 { "Choose a model to start" } else { "Add a model to start" }
+}
+
+/// The field's id, for `app` to focus when the window opens and after New chat.
+pub fn composer_id() -> ui.Id { ui.key("root").child("window").child("main").child("composer").child("bar").child("words").child("field") }
+
+/// The room for words beside the buttons.
+priv fn words_width(s: view.State, column: f32) -> f32 {
+    column - BAR_EDGE - (32.0 + 8.0 + BAR_PAD) - (if thinks(s) { THINK_W + 8.0 } else { 0.0 }) - 2.0 * EDIT_PAD_X
+}
+
+priv fn bar_height(p: Page) -> f32 { page_height(p) + 2.0 * BAR_PAD }
+
+priv fn draw_composer(s: view.State, note: Option<Notice>, move page: Page, mut v: ui.View<view.Msg>, column: f32) {
+    let bar_h = bar_height(page)
+    v.col("composer", ui.Box { w: .Fill, h: .Fixed(bar_h + COMPOSER_PAD + notice_height(note)), align: .Center }) { mut v =>
+        if note is .Some(n) { draw_notice(mut v, n, column) }
+        let here = s.composer.focused
+        let border = v.style(ui.Style { bg: .Some(c_panel()), border: .Some(if here { c_faint() } else { c_line() }), border_w: if here { 1.5 } else { 1.0 }, radius: 14.0 })
+        v.row("bar", ui.Box { w: .Fixed(column), h: .Fixed(bar_h), gap: 8.0, align: .End, style: border, pad: ui.Insets { left: BAR_EDGE, top: BAR_PAD, right: BAR_PAD, bottom: BAR_PAD, specified: true } }) { mut v =>
+            draw_editor(mut v, s, move page)
+            if thinks(s) { think_switch(mut v, s.thinking, !s.replying) }
+            send_button(mut v, s)
+        }
+    }
+}
+
+/// Whether the chosen model can reason before it answers.
+priv fn thinks(s: view.State) -> bool { if chosen_model(s) is .Some(i) { s.models[i].arch == "qwen3" } else { false } }
+
+priv fn think_switch(mut v: ui.View<view.Msg>, on: bool, enabled: bool) {
+    let look = ui.Style { radius: 16.0, focus_for: v.scope_id().child("think"), border_w: 1.0, border: .Some(if on { c_tint_line() } else { ink(0x403D44) }) }
+    if on { look.bg = .Some(c_tint()) }
+    if enabled { look.hover_bg = .Some(if on { ink(0x48272C) } else { ink(0x302E33) }) }
+    let style = v.style(look)
+    let color = if !enabled { c_faint() } else if on { c_rose() } else { c_muted() }
+    let text = type_style(mut v, SMALL_PT, ui.FACE_MEDIUM, color)
+    v.row("think", ui.Box { w: .Fixed(THINK_W), h: .Fixed(32.0), gap: 5.0, align: .Center, justify: .Center, style }) { mut v =>
+        v.on_click(.ToggleThinking)
+        v.describe(if enabled { 0 } else { ui.DISABLED }, "Think before answering")
+        v.describe_switch(on)
+        icon(mut v, "icon", "brain", 12.0, color)
+        v.text_box("label", "Think", .Hug, .Hug, text)
+    }
+}
+
+priv fn send_button(mut v: ui.View<view.Msg>, s: view.State) {
+    let enabled = s.replying || can_send(s)
+    let look = ui.Style { radius: 16.0, focus_for: v.scope_id().child("send"), bg: .Some(if s.replying { c_text() } else if enabled { c_accent() } else { ink(0x38363B) }) }
+    if enabled {
+        look.hover_bg = .Some(if s.replying { ink(0xFFFFFF) } else { c_accent_hot() })
+        look.pressed_bg = .Some(if s.replying { c_muted() } else { c_accent_down() })
+    }
+    let style = v.style(look)
+    v.row("send", ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), align: .Center, justify: .Center, style }) { mut v =>
+        v.on_click(if s.replying { .Stop } else { .Send })
+        v.describe(if enabled { 0 } else { ui.DISABLED }, if s.replying { "Stop" } else { "Send" })
+        if s.replying { icon(mut v, "stop", "stop.fill", 12.0, c_bg()) } else { icon(mut v, "send", "arrow.up", 14.0, if enabled { ink(0xFFFFFF) } else { c_faint() }) }
+    }
+}
+
+priv fn draw_notice(mut v: ui.View<view.Msg>, n: Notice, column: f32) {
+    let style = v.style(ui.Style { bg: .Some(ink(0x2B1D20)), border: .Some(ink(0x54333A)), border_w: 1.0, radius: 10.0 })
+    let text = type_style(mut v, UI_PT, ui.FACE_REGULAR, c_text())
+    let h = height_of(n.lines, NOTICE_LINE) + 18.0
+    v.row("notice", ui.Box { w: .Fixed(column), h: .Fixed(h), gap: 10.0, style, pad: ui.Insets { left: 14.0, top: 9.0, right: 8.0, bottom: 0.0, specified: true } }) { mut v =>
+        icon(mut v, "icon", "exclamationmark.triangle.fill", 13.0, c_rose())
+        v.col("words", ui.Box { w: .Fill, h: .Fill }) { mut v => paragraph(mut v, "text", n.text, n.lines, NOTICE_LINE, text) }
+        if n.lines[n.lines.len() - 1].cut { icon_button(mut v, "copy", "doc.on.doc", "Copy the whole message", 20.0, 11.0, .CopyText { text: n.text.clone() }) }
+        icon_button(mut v, "close", "xmark", "Dismiss", 20.0, 10.0, .DismissNotice)
+    }
+    v.spacer("gap", .Fill, .Fixed(8.0))
+}

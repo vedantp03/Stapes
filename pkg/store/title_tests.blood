@@ -1,0 +1,84 @@
+namespace store
+
+test "a short first message is the title" {
+    assert title_from("Why is the sea salty?") == "Why is the sea salty?"
+}
+
+test "the title is the first line with any words" {
+    assert title_from("\n   \r\n\t\n  Plan a trip  \r\nto Oslo") == "Plan a trip"
+}
+
+test "a message with nothing to show is a new chat" {
+    for text in ["", "   ", "\n\r\n\t", "---", "***\n", "#", "> ", "- ", "```\n```", "**", "\u{a0}\u{3000}"] {
+        std.test.assert_eq(text, title_from(text), "New chat")
+    }
+}
+
+test "a long line is cut after a whole word" {
+    let title = title_from("Explain how the moon makes the tides rise and fall twice a day")
+    assert title == "Explain how the moon makes the tides"
+}
+
+test "exactly forty characters stay whole and the word after them goes" {
+    let forty = "aaaaaaaaa bbbbbbbbb ccccccccc dddddddddd"
+    assert forty.len() == 40
+    assert title_from(forty) == forty
+    assert title_from("$forty e") == forty
+    assert title_from("${forty}e") == "aaaaaaaaa bbbbbbbbb ccccccccc"
+}
+
+test "one very long word is cut at forty characters" {
+    let word = "https://example.com/a/really/long/path/that/never/has/a/space/in/it"
+    assert title_from(word) == word[0..40]
+}
+
+test "a short word before a very long one doesn't become the whole title" {
+    let title = title_from("Read https://example.com/a/really/long/path/that/never/ends")
+    assert title == "Read https://example.com/a/really/long/p"
+}
+
+test "text without spaces is cut between characters" {
+    let long = std.text.repeat("海", 60)
+    assert title_from(long) == std.text.repeat("海", 40)
+}
+
+test "emoji are never cut apart" {
+    // Several code points each, shown as one picture.
+    for emoji in ["🌊", "👩‍👩‍👧‍👦", "👍🏽", "🇳🇴", "é"] {
+        std.test.assert_eq(emoji, title_from(std.text.repeat(emoji, 60)), std.text.repeat(emoji, 40))
+    }
+}
+
+test "Markdown marks are left out" {
+    assert title_from("# Trip to Oslo") == "Trip to Oslo"
+    assert title_from("### **Trip** to `Oslo`") == "Trip to Oslo"
+    assert title_from("> - quoted bullet") == "quoted bullet"
+    assert title_from("* [ ] milk") == "[ ] milk"
+    assert title_from("---\n\n# After a rule") == "After a rule"
+    assert title_from("```python\nprint(1)\n```") == "print(1)"
+}
+
+test "marks that carry meaning stay" {
+    assert title_from("#hashtag ideas") == "#hashtag ideas"
+    assert title_from("-5 + 3 * 2") == "-5 + 3 * 2"
+    assert title_from("C# or C++?") == "C# or C++?"
+    assert title_from("what does __init__ do") == "what does __init__ do"
+    assert title_from("???") == "???"
+}
+
+test "runs of blanks and control characters become one space" {
+    assert title_from("a\t\tb \u{a0} c\u{0}\u{1b}d\u{3000}") == "a b c d"
+}
+
+test "a huge pasted line doesn't freeze the app" {
+    assert title_from(std.text.repeat("- ", 500_000)) == "New chat"
+    assert title_from("${std.text.repeat("> ", 500_000)}done") == "done"
+    assert title_from(std.text.repeat("word ", 200_000)) == "word word word word word word word word"
+}
+
+test "a title stays short and visible whatever the text" {
+    assert title_from("a${"\u{301}".repeat(500_000)} b").len() <= 1200
+    assert title_from("\u{200b}\u{200d}\u{feff}") == "New chat"
+    assert title_from("\u{200b}\nReal words") == "Real words"
+    assert title_from("\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467} trip") == "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467} trip"
+}

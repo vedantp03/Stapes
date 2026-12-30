@@ -1,0 +1,470 @@
+/// Every model here is a few hundred bytes built in memory. Weights are zeros.
+namespace library
+
+/// A small model the engine can load, unless a test changes something.
+priv struct Fake {
+    arch: str = "qwen3"
+    name: str = "Tiny Chat"
+    /// `general.file_type`, or none to leave it out.
+    file_type: Option<u32> = .Some(15)
+    pre: str = "qwen2"
+    /// Heads, key/value heads and head size, as in Qwen3 0.6B. No head size leaves the setting out.
+    heads: (u32, u32, u32) = small_heads()
+    /// Extra whole-number settings.
+    numbers: Vec<(str, u32)> = []
+    /// Extra text settings.
+    texts: Vec<(str, str)> = []
+    norm_type: u32 = 0
+    embed_type: u32 = 14
+    weight_type: u32 = 12
+}
+
+priv fn small_heads() -> (u32, u32, u32) { (16, 8, 128) }
+
+priv fn push_text(mut w: std.bytes.Writer, s: str) {
+    w.push_u64_le(s.len())
+    w.push_bytes(s)
+}
+
+priv fn push_text_setting(mut w: std.bytes.Writer, key: str, value: str) {
+    push_text(mut w, key)
+    w.push_u32_le(gguf.ValueType.String.to_u32())
+    push_text(mut w, value)
+}
+
+priv fn push_number_setting(mut w: std.bytes.Writer, key: str, value: u32) {
+    push_text(mut w, key)
+    w.push_u32_le(gguf.ValueType.Uint32.to_u32())
+    w.push_u32_le(value)
+}
+
+/// Bytes of a complete GGUF file: settings, three tensors, then their weights.
+priv fn build(f: Fake) -> Vec<u8> {
+    let texts = f.texts.clone()
+    if !f.arch.is_empty() { texts.push(("general.architecture", f.arch.clone())) }
+    if !f.name.is_empty() { texts.push(("general.name", f.name.clone())) }
+    if !f.pre.is_empty() { texts.push(("tokenizer.ggml.pre", f.pre.clone())) }
+    let numbers = f.numbers.clone()
+    numbers.push(("${f.arch}.context_length", 40_960))
+    numbers.push(("${f.arch}.attention.head_count", f.heads.0))
+    numbers.push(("${f.arch}.attention.head_count_kv", f.heads.1))
+    if f.heads.2 > 0 { numbers.push(("${f.arch}.attention.key_length", f.heads.2)) }
+    if f.file_type is .Some(n) { numbers.push(("general.file_type", n)) }
+
+    let w = std.bytes.Writer.new()
+    w.push_u32_le(gguf.MAGIC_LE)
+    w.push_u32_le(3)
+    w.push_u64_le(3)
+    w.push_u64_le(texts.len() + numbers.len())
+    for t in texts { push_text_setting(mut w, t.0, t.1) }
+    for n in numbers { push_number_setting(mut w, n.0, n.1) }
+
+    let offset: u64 = 0
+    let tensors: [(str, u64, u32); 3] = [
+        ("token_embd.weight", 2, f.embed_type),
+        ("blk.0.attn_norm.weight", 1, f.norm_type),
+        ("blk.0.attn_q.weight", 8, f.weight_type),
+    ]
+    for t in tensors {
+        push_text(mut w, t.0)
+        w.push_u32_le(if t.1 == 1 { 1 } else { 2 })
+        w.push_u64_le(256)
+        if t.1 != 1 { w.push_u64_le(t.1) }
+        w.push_u32_le(t.2)
+        w.push_u64_le(offset)
+        let layout = gguf.block_layout(t.2) ?? gguf.BlockLayout { elements: 1, bytes: 4 }
+        offset += (256 / layout.elements * layout.bytes * t.1 + 31) / 32 * 32
+    }
+    let bytes = w.into_vec()
+    let padded = (bytes.len() + 31) / 32 * 32 + offset
+    while bytes.len() < padded { bytes.push(0) }
+    bytes
+}
+
+priv fn put(path: str, move bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.parent_in(.Posix, path) ?? "/"
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.write(path, bytes)?
+}
+
+/// Scans a folder holding only this file and returns what it was listed as.
+priv fn listed(file_name: str, move bytes: Vec<u8>) -> domain.ModelInfo needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove_tree("/one")?
+    put("/one/$file_name", move bytes)?
+    let models = scan(["/one"])
+    assert models.len() == 1
+    models[0].clone()
+}
+
+priv fn reason(m: domain.ModelInfo) -> str {
+    match m.support { .Ready => "", .Unsupported(why) => why.clone() }
+}
+
+priv fn names(models: Vec<domain.ModelInfo>) -> Vec<str> { [m.name.clone() for m in models] }
+
+test "default folders are Stapes's own, then both LM Studio ones" {
+    assert default_dirs("/home/sam") == [
+        "/home/sam/.stapes/models",
+        "/home/sam/.lmstudio/models",
+        "/home/sam/.cache/lm-studio/models",
+    ]
+    assert default_dirs("/home/sam/")[0] == "/home/sam/.stapes/models"
+    assert default_dirs("").is_empty()
+}
+
+test "a good model is ready, with its details filled in" {
+    provide { std.sys.MemFs } {
+        let bytes = build(Fake {})
+        let size = bytes.len()
+        let m = listed("tiny.gguf", move bytes)?
+        assert m == domain.ModelInfo {
+            path: "/one/tiny.gguf",
+            name: "Tiny Chat",
+            arch: "qwen3",
+            quant: "Q4_K_M",
+            size_bytes: size,
+            context_len: 40_960,
+            support: .Ready,
+        }
+        let llama = listed("tiny.gguf", build(Fake { arch: "llama", pre: "llama-bpe" }))?
+        assert llama.support == .Ready
+        assert llama.context_len == 40_960
+    }
+}
+
+/// F16, Q4_0, Q4_1, Q8_0, Q4_K, Q6_K and BF16, from the engine's documentation.
+priv fn accepted() -> Vec<u32> { [1, 2, 3, 8, 12, 14, 30] }
+
+test "every weight type the engine reads is ready" {
+    provide { std.sys.MemFs } {
+        for t in accepted() {
+            let m = listed("m.gguf", build(Fake { weight_type: t }))?
+            std.test.assert_eq(weight_label(t), reason(m), "")
+        }
+    }
+}
+
+test "every other weight type is refused by name" {
+    provide { std.sys.MemFs } {
+        // Numbers and names as in ggml's own list, `enum ggml_type` in ggml.h.
+        for c in [(6u32, "Q5_0"), (7, "Q5_1"), (10, "Q2_K"), (11, "Q3_K"), (13, "Q5_K"), (16, "IQ2_XXS"), (18, "IQ3_XXS"), (20, "IQ4_NL"), (23, "IQ4_XS")] {
+            let m = listed("m.gguf", build(Fake { weight_type: c.0, file_type: .Some(17) }))?
+            std.test.assert_eq(c.1, reason(m), "${c.1} weights aren't supported yet. Try a Q4_K_M version.")
+        }
+        for t in 0..=gguf.MAX_GGML_TYPE {
+            if accepted().contains(t) || gguf.block_layout(t) is .None { continue }
+            let m = listed("m.gguf", build(Fake { weight_type: t, file_type: .Some(17) }))?
+            assert m.support is .Unsupported { .. }
+        }
+    }
+}
+
+test "full-precision numbers are fine for vectors but not for whole tables" {
+    provide { std.sys.MemFs } {
+        assert listed("m.gguf", build(Fake { norm_type: 0 }))?.support == .Ready
+        assert reason(listed("m.gguf", build(Fake { norm_type: 10 }))?).starts_with("Q2_K weights")
+        assert reason(listed("m.gguf", build(Fake { embed_type: 0 }))?).starts_with("F32 weights")
+    }
+}
+
+test "Q4_1 is fine for layers but not for the token table" {
+    provide { std.sys.MemFs } {
+        assert listed("m.gguf", build(Fake { weight_type: 3, file_type: .Some(3) }))?.support == .Ready
+        let m = listed("m.gguf", build(Fake { embed_type: 3, file_type: .Some(3) }))?
+        assert reason(m) == "This Q4_1 version isn't supported yet. Try a Q4_K_M version."
+    }
+}
+
+test "a Q4_K file with odd layers isn't told to try Q4_K again" {
+    provide { std.sys.MemFs } {
+        let m = listed("m.gguf", build(Fake { weight_type: 6 }))?
+        assert reason(m) == "Q5_0 weights aren't supported yet. Try a Q8_0 version."
+    }
+}
+
+test "models of other families say which family" {
+    provide { std.sys.MemFs } {
+        for c in [
+            ("gemma3", "Gemma models aren't supported yet"),
+            ("qwen2", "Qwen2 and Qwen2.5 models aren't supported yet"),
+            ("qwen3moe", "Qwen3 MoE models aren't supported yet"),
+            ("phi3", "Phi models aren't supported yet"),
+            ("nomic-bert", "Embedding models can't chat"),
+            ("zebra9", "This kind of model (zebra9) isn't supported yet"),
+            ("LLAMA", "This kind of model (LLAMA) isn't supported yet"),
+        ] {
+            let m = listed("m.gguf", build(Fake { arch: c.0.clone() }))?
+            std.test.assert_eq(c.0, reason(m), c.1)
+            assert m.arch == c.0
+            assert m.context_len == 40_960
+        }
+    }
+}
+
+test "files of a supported family that the engine still can't use" {
+    provide { std.sys.MemFs } {
+        // Llama 2 and older Mistral files.
+        assert reason(listed("m.gguf", build(Fake { arch: "llama", pre: "default" }))?) == "This model's vocabulary isn't supported yet"
+        assert reason(listed("m.gguf", build(Fake { arch: "llama", pre: "" }))?) == "This model's vocabulary isn't supported yet"
+        assert reason(listed("m.gguf", build(Fake { numbers: [("qwen3.expert_count", 8)] }))?) == "Mixture-of-experts models aren't supported yet"
+        assert reason(listed("m.gguf", build(Fake { numbers: [("qwen3.pooling_type", 3)] }))?) == "Embedding models can't chat"
+        assert reason(listed("m.gguf", build(Fake { texts: [("general.type", "adapter")] }))?) == "This is an add-on, not a whole model"
+        assert reason(listed("m.gguf", build(Fake { arch: "" }))?) == "This file doesn't say what kind of model it is"
+    }
+}
+
+test "a file cut off anywhere is incomplete, never a crash and never ready" {
+    provide { std.sys.MemFs } {
+        let whole = build(Fake {})
+        for len in 4..whole.len() {
+            let m = listed("cut.gguf", whole.slice(0, len))?
+            std.test.assert_eq("cut to $len bytes", reason(m), "This file is incomplete")
+            assert m.size_bytes == len
+        }
+        assert listed("cut.gguf", whole.clone())?.support == .Ready
+    }
+}
+
+test "a file that isn't a model says so" {
+    provide { std.sys.MemFs } {
+        let html = listed("Page-Q8_0.gguf", std.bytes.of_str("<html>Sign in to download</html>"))?
+        assert reason(html) == "This isn't a GGUF model file"
+        assert html.name == "Page"
+        assert html.quant == "Q8_0"
+        assert reason(listed("a.gguf", std.bytes.of_str("GG"))?) == "This isn't a GGUF model file"
+        assert reason(listed("a.gguf", [])?) == "This file is empty"
+        let old = build(Fake {})
+        old[4] = 1
+        assert reason(listed("a.gguf", old)?) == "This kind of GGUF file isn't supported yet"
+        let damaged = build(Fake {})
+        // The first setting's type.
+        damaged[24 + 8 + "general.architecture".len()] = 99
+        assert reason(listed("a.gguf", damaged)?) == "This file is damaged, or in a format that isn't supported"
+    }
+}
+
+test "a model without weights isn't ready" {
+    provide { std.sys.MemFs } {
+        let w = std.bytes.Writer.new()
+        w.push_u32_le(gguf.MAGIC_LE)
+        w.push_u32_le(3)
+        w.push_u64_le(0)
+        w.push_u64_le(2)
+        push_text_setting(mut w, "general.architecture", "llama")
+        push_text_setting(mut w, "tokenizer.ggml.pre", "llama-bpe")
+        while w.len() % 32 != 0 { w.push_u8(0) }
+        assert reason(listed("vocab.gguf", w.into_vec())?) == "This file has no model weights"
+    }
+}
+
+test "finds models in LM Studio's folders and skips what isn't a model" {
+    provide { std.sys.MemFs } {
+        let root = "/home/.lmstudio/models"
+        put("$root/qwen/Qwen3-4B-GGUF/Qwen3-4B-Q4_K_M.gguf", build(Fake { name: "Qwen3 4B" }))?
+        put("$root/meta/Llama/llama.GGUF", build(Fake { name: "Llama", arch: "llama", pre: "llama-bpe" }))?
+        put("$root/top.gguf", build(Fake { name: "Top" }))?
+        put("$root/qwen/vision/mmproj-model-f16.gguf", build(Fake { name: "Eyes" }))?
+        put("$root/qwen/vision/other-mmProj-f16.gguf", build(Fake { name: "Eyes" }))?
+        put("$root/qwen/vision/projector.gguf", build(Fake { name: "Eyes", arch: "clip" }))?
+        put("$root/qwen/Qwen3-4B-GGUF/._Qwen3-4B-Q4_K_M.gguf", std.bytes.of_str("junk"))?
+        put("$root/qwen/Qwen3-4B-GGUF/README.md", std.bytes.of_str("hello"))?
+        put("$root/qwen/Qwen3-4B-GGUF/model.gguf.part", std.bytes.of_str("GGUF"))?
+        put("$root/.gguf", std.bytes.of_str("junk"))?
+        assert names(scan(["/home/missing", root.clone(), ""])) == ["Llama", "Qwen3 4B", "Top"]
+        assert scan([]).is_empty()
+        assert scan(["/home/missing"]).is_empty()
+        // A file given instead of a folder.
+        assert scan(["$root/top.gguf"]).is_empty()
+    }
+}
+
+test "only the first part of a split model is listed, and it isn't ready" {
+    provide { std.sys.MemFs } {
+        for part in ["00001", "00002", "00003"] {
+            put("/m/Big-Q4_K_M-$part-of-00003.gguf", build(Fake { name: "" }))?
+        }
+        let models = scan(["/m"])
+        assert models.len() == 1
+        assert models[0].path == "/m/Big-Q4_K_M-00001-of-00003.gguf"
+        assert models[0].name == "Big"
+        assert models[0].quant == "Q4_K_M"
+        assert reason(models[0]) == "Models split into several files aren't supported yet"
+        // One part of one is a whole model, whatever its name looks like.
+        assert listed("Small-00001-of-00001.gguf", build(Fake {}))?.support == .Ready
+        assert listed("best-of-breed.gguf", build(Fake {}))?.support == .Ready
+    }
+}
+
+test "the same file reached twice is listed once" {
+    provide { std.sys.MemFs } {
+        put("/a/pub/repo/m.gguf", build(Fake { name: "Once" }))?
+        std.sys.Fs.make_dir_all("/b")?
+        std.sys.Fs.symlink("/a/pub/repo/m.gguf", "/b/link.gguf")?
+        std.sys.Fs.symlink("/a/pub", "/b/folder")?
+        assert names(scan(["/a", "/a/", "/a/pub", "/b"])) == ["Once"]
+        assert scan(["/a", "/b"])[0].path == "/a/pub/repo/m.gguf"
+        // Reached only through links, it is still found.
+        assert scan(["/b"])[0].path == "/b/link.gguf"
+        // Two real copies are two models.
+        put("/a/copy.gguf", build(Fake { name: "Once" }))?
+        assert scan(["/a", "/b"]).len() == 2
+    }
+}
+
+test "links that lead nowhere or in circles do no harm" {
+    provide { std.sys.MemFs } {
+        put("/a/x/m.gguf", build(Fake { name: "Here" }))?
+        std.sys.Fs.symlink("/a", "/a/x/back")?
+        std.sys.Fs.symlink("/a/x", "/a/y")?
+        std.sys.Fs.symlink("/gone/Lost-Q4_0.gguf", "/a/Lost-Q4_0.gguf")?
+        std.sys.Fs.symlink("/gone/folder", "/a/lost")?
+        let models = scan(["/a"])
+        assert names(models) == ["Here", "Lost"]
+        assert reason(models[1]) == "This file can't be opened"
+        assert models[1].quant == "Q4_0"
+    }
+}
+
+test "looks four folders deep and no further" {
+    provide { std.sys.MemFs } {
+        put("/a/1/2/3/4/deep.gguf", build(Fake { name: "Deep" }))?
+        put("/a/1/2/3/4/5/deeper.gguf", build(Fake { name: "Deeper" }))?
+        assert names(scan(["/a"])) == ["Deep"]
+    }
+}
+
+test "ready models come first, then names in order whatever their case" {
+    provide { std.sys.MemFs } {
+        put("/m/1.gguf", build(Fake { name: "zebra" }))?
+        put("/m/2.gguf", build(Fake { name: "Apple", arch: "gemma3" }))?
+        put("/m/3.gguf", build(Fake { name: "apple" }))?
+        put("/m/4.gguf", std.bytes.of_str("junk"))?
+        put("/m/5.gguf", build(Fake { name: "Banana" }))?
+        put("/m/0.gguf", build(Fake { name: "zebra" }))?
+        let models = scan(["/m"])
+        assert names(models) == ["apple", "Banana", "zebra", "zebra", "4", "Apple"]
+        assert models[2].path == "/m/0.gguf"
+    }
+}
+
+test "names are readable even when the file's own name is no help" {
+    provide { std.sys.MemFs } {
+        for c in [
+            ("tiny.gguf", "Tiny Chat 1B", "Tiny Chat 1B"),
+            ("tiny.gguf", "  Tiny\n\tChat \u{0007} ", "Tiny Chat"),
+            ("tiny.gguf", "models/acme/Tiny-Chat-0.6B", "Tiny Chat 0.6B"),
+            ("tiny.gguf", "Tiny Chat-2 (test)", "Tiny Chat-2 (test)"),
+            ("tiny.gguf", "Tiny Chat 4B Instruct Awq", "Tiny Chat 4B Instruct"),
+            ("tiny.gguf", "Tiny-Chat-4B-GPTQ", "Tiny Chat 4B"),
+            ("tiny.gguf", "Awq", "Awq"),
+            ("My Model-Q4_K_M.gguf", "", "My Model"),
+            ("tiny-Q4_0-chat.gguf", "---", "tiny chat"),
+            ("Tiny-Chat-1B-Q4_K_M.gguf", "", "Tiny Chat 1B"),
+            ("tiny_chat-v0.2.q8_0.gguf", " ", "tiny chat v0.2"),
+            ("Q8_0.gguf", "", "Q8_0"),
+            ("Café-Ünï.gguf", "", "Café Ünï"),
+        ] {
+            let m = listed(c.0, build(Fake { name: c.1.clone() }))?
+            std.test.assert_eq(c.0, m.name, c.2)
+        }
+        let long = listed("m.gguf", build(Fake { name: "word ".repeat(200) }))?
+        assert long.name.len() <= 90
+        assert long.support == .Ready
+    }
+}
+
+test "the weight label comes from the file, checked against its name" {
+    provide { std.sys.MemFs } {
+        // Both agree, or only one of them says.
+        assert listed("m-Q4_K_M.gguf", build(Fake {}))?.quant == "Q4_K_M"
+        assert listed("m.gguf", build(Fake {}))?.quant == "Q4_K_M"
+        assert listed("m-q4_k_s.gguf", build(Fake { file_type: .None }))?.quant == "Q4_K_S"
+        assert listed("m.gguf", build(Fake { file_type: .None }))?.quant == "Q4_K"
+        assert listed("m.gguf", build(Fake { file_type: .Some(999) }))?.quant == "Q4_K"
+        // The file claims F16 but holds Q4_K weights, as its name says.
+        assert listed("m-Q4_K_M.gguf", build(Fake { file_type: .Some(1) }))?.quant == "Q4_K_M"
+        // The name is the wrong one.
+        assert listed("m-Q8_0.gguf", build(Fake {}))?.quant == "Q4_K_M"
+        assert listed("m-BF16.gguf", build(Fake { file_type: .Some(32), weight_type: 30 }))?.quant == "BF16"
+    }
+}
+
+test "reads the start of a big model, not all of it" {
+    provide { std.sys.MemFs } {
+        let bytes = build(Fake {})
+        while bytes.len() < 5 * FIRST_READ_BYTES { bytes.push(0) }
+        put("/m/big.gguf", move bytes)?
+        assert read_header("/m/big.gguf")?.bytes.len() == FIRST_READ_BYTES
+        assert scan(["/m"])[0].support == .Ready
+    }
+}
+
+test "keeps reading when a long word list makes the header big" {
+    provide { std.sys.MemFs } {
+        let padding = "x".repeat(2 * FIRST_READ_BYTES)
+        put("/m/words.gguf", build(Fake { texts: [("tokenizer.chat_template", padding.clone())] }))?
+        assert scan(["/m"])[0].support == .Ready
+
+        // Longer than any real header: give up instead of loading it all.
+        let texts: Vec<(str, str)> = []
+        for i in 0..36 { texts.push(("filler.$i", padding.clone())) }
+        put("/m/words.gguf", build(Fake { texts }))?
+        assert read_header("/m/words.gguf")?.bytes.len() == MAX_HEADER_BYTES
+        assert reason(scan(["/m"])[0]) == "This file is damaged, or in a format that isn't supported"
+    }
+}
+
+test "a folder with far too many files still finishes, nearest models first" {
+    provide { std.sys.MemFs } {
+        put("/m/zz.gguf", build(Fake { name: "Near" }))?
+        put("/m/sub/inner/far.gguf", build(Fake { name: "Far" }))?
+        for i in 0..MAX_ENTRIES { std.sys.Fs.write("/m/sub/f$i", [])? }
+        assert names(scan(["/m"])) == ["Near"]
+        // The limit is per folder given, so one bad folder doesn't hide the next.
+        put("/n/ok.gguf", build(Fake { name: "Next" }))?
+        assert names(scan(["/m", "/n"])) == ["Near", "Next"]
+    }
+}
+
+test "only model shapes the engine has code for are ready" {
+    provide { std.sys.MemFs } {
+        // Qwen3 0.6B and 1.7B, 4B, 8B; Llama 3.2 1B and 3B.
+        for h in [(16u32, 8u32, 128u32), (20, 5, 128), (32, 8, 128), (32, 8, 64), (24, 8, 128)] {
+            std.test.assert_eq("${h.0}/${h.1}/${h.2}", listed("m.gguf", build(Fake { heads: h }))?.support, domain.Support.Ready)
+        }
+        // Qwen3 14B, Qwen3 32B, Llama 70B's size, and shapes that make no sense.
+        for h in [(40u32, 8u32, 128u32), (64, 8, 128), (64, 8, 64), (16, 8, 64), (8, 8, 128), (0, 8, 128), (16, 0, 128), (10, 4, 128)] {
+            assert reason(listed("m.gguf", build(Fake { heads: h }))?) == "This size of model isn't supported yet. Try a smaller one."
+        }
+    }
+}
+
+test "a head size that isn't stated follows from the model's width" {
+    provide { std.sys.MemFs } {
+        let width = ("llama.embedding_length", 2048u32)
+        let m = listed("m.gguf", build(Fake { arch: "llama", pre: "llama-bpe", heads: (32, 8, 0), numbers: [width] }))?
+        assert m.support == .Ready
+    }
+}
+
+test "a stretched context without its table is refused" {
+    provide { std.sys.MemFs } {
+        let yarn = listed("m.gguf", build(Fake { texts: [("qwen3.rope.scaling.type", "yarn")] }))?
+        assert reason(yarn) == "This long-context version isn't supported yet. Try the standard one."
+        let none = listed("m.gguf", build(Fake { texts: [("qwen3.rope.scaling.type", "none")] }))?
+        assert none.support == .Ready
+    }
+}
+
+test "small vectors must be in full precision" {
+    provide { std.sys.MemFs } {
+        assert !(listed("m.gguf", build(Fake { norm_type: 1 }))?.support is .Ready)
+        assert !(listed("m.gguf", build(Fake { norm_type: 30 }))?.support is .Ready)
+    }
+}
+
+test "a whole model named like a part is listed as a model" {
+    provide { std.sys.MemFs } {
+        assert listed("story-2-of-5.gguf", build(Fake {}))?.support == .Ready
+    }
+}

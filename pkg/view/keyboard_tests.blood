@@ -1,0 +1,124 @@
+/// Reaching everything without a mouse, and not being shown the keyboard's place with one.
+namespace view
+
+/// Presses Tab until the keyboard is on `id`. False when it doesn't get there.
+priv fn tab_to(mut w: ui.Scene<view.Msg>, mut d: Desk, id: ui.Id, back: bool) -> bool {
+    for _i in 0..40u64 {
+        press(mut w, mut d, .Tab, ui.Mods { shift: back })
+        if w.focused() == id { return true }
+    }
+    false
+}
+
+priv fn bin_of(id: u64) -> ui.Id { chats_id().child("chat").index(id).child("delete") }
+
+test "Tab reaches the bin of a chat that isn't open, in both directions" {
+    let d = a_desk()
+    let w = open_scene(d)
+    assert tab_to(mut w, mut d, bin_of(22), false)
+    press(mut w, mut d, .Tab, ui.Mods {})
+    assert w.focused() != bin_of(22)
+    press(mut w, mut d, .Tab, ui.Mods { shift: true })
+    assert w.focused() == bin_of(22)
+    d.sent.clear()
+    press(mut w, mut d, .Enter, ui.Mods {})
+    assert d.sent == ["ask 22"]
+}
+
+test "asking to delete with a key moves the keyboard to Cancel, and Cancel moves it back" {
+    let d = a_desk()
+    let w = open_scene(d)
+    let cancel = chats_id().child("confirm").index(22).child("no")
+    for answer in [ui.KeyIn.Enter, ui.KeyIn.Space, ui.KeyIn.Escape] {
+        assert tab_to(mut w, mut d, bin_of(22), false)
+        press(mut w, mut d, .Space, ui.Mods {})
+        assert w.focused() == cancel
+        d.sent.clear()
+        press(mut w, mut d, answer, ui.Mods {})
+        assert d.sent == ["keep"]
+        assert w.focused() == bin_of(22)
+    }
+}
+
+test "after deleting with a key the keyboard is on the next chat, or on the composer when none is left" {
+    let d = a_desk()
+    let w = open_scene(d)
+    for (gone, next) in [(11u64, chats_id().child("chat").index(22)), (22, view.composer_id())] {
+        assert tab_to(mut w, mut d, bin_of(gone), false)
+        press(mut w, mut d, .Enter, ui.Mods {})
+        assert tab_to(mut w, mut d, chats_id().child("confirm").index(gone).child("yes"), true)
+        press(mut w, mut d, .Enter, ui.Mods {})
+        assert w.focused() == next
+    }
+    assert d.s.conversations.is_empty()
+}
+
+test "deleting with the mouse gives the cursor back to the composer" {
+    let d = a_desk()
+    let w = open_scene(d)
+    let confirm = chats_id().child("confirm").index(22)
+    for button in ["no", "yes"] {
+        assert click(mut w, mut d, chats_id().child("chat").index(22))
+        assert click(mut w, mut d, bin_of(22))
+        assert click(mut w, mut d, confirm.child(button))
+        assert w.focused() == view.composer_id()
+    }
+}
+
+test "words typed after a click on Send go into the composer, and a space doesn't stop the reply" {
+    let d = a_desk()
+    let w = writing(mut d)
+    type_in(mut w, mut d, "First question")
+    assert click(mut w, mut d, bar_id().child("send"))
+    // What the app does on Send. The button under the mouse is Stop from here on.
+    d.s.composer.clear()
+    d.s.replying = true
+    d.s.replying_in = 11
+    show(mut w, d)
+    d.sent.clear()
+    type_in(mut w, mut d, "hi")
+    press(mut w, mut d, .Space, NONE)
+    type_in(mut w, mut d, "there")
+    assert !d.sent.contains("stop")
+    assert d.s.composer.value == "hi there" && d.s.composer.focused
+}
+
+test "words typed after a click on Stop or Think go into the composer" {
+    for (button, replying, said) in [("send", true, "stop"), ("think", false, "think")] {
+        let d = a_desk()
+        d.s.replying = replying
+        d.s.replying_in = 11
+        let w = writing(mut d)
+        assert click(mut w, mut d, bar_id().child(button))
+        assert d.sent == [said.clone()]
+        d.s.replying = false
+        show(mut w, d)
+        type_in(mut w, mut d, "next")
+        assert d.s.composer.value == "next" && d.s.composer.focused
+    }
+}
+
+test "the cursor blinks, rests while typing, and stops after a while so that an idle window sleeps" {
+    let d = view.Draft {}
+    assert !d.blinks() && !cursor_lit(d)
+    d.apply_change(view.Change { act: .Focus { on: true }, top: 0.0 })
+    assert d.blinks() && cursor_lit(d)
+    // The timer doesn't start over at a key press, so the first beat after one may come at once.
+    d.blink()
+    assert cursor_lit(d)
+    d.blink()
+    assert !cursor_lit(d)
+    d.apply_change(view.Change { act: .Insert { text: "a" }, top: 0.0 })
+    assert cursor_lit(d)
+    d.blink()
+    assert cursor_lit(d)
+    d.blink()
+    assert !cursor_lit(d)
+    let beats: u64 = 0
+    while d.blinks() && beats < 100 { d.blink(); beats += 1 }
+    assert cursor_lit(d) && beats * view.BLINK_MS >= 5_000 && beats * view.BLINK_MS <= 20_000
+    d.paste("b")
+    assert d.blinks()
+    d.apply_change(view.Change { act: .Focus { on: false }, top: 0.0 })
+    assert !d.blinks() && !cursor_lit(d)
+}

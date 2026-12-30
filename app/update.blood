@@ -1,0 +1,347 @@
+/// What each message and each piece of engine news does to the model.
+namespace app
+
+/// The longest pause between the two clicks of a double click, as macOS has it by default.
+const DOUBLE_CLICK_MS: u64 = 500
+
+/// Applies one window message at wall-clock time `now_ms`.
+pub fn update(mut m: app.Model, move msg: view.Msg, now_ms: u64) {
+    match move msg {
+        .NewChat => {
+            m.ui.selected = .None
+            m.ui.folder = ""
+            m.ui.sheet = .None
+            m.ui.confirm_delete = .None
+        }
+        .Select { index } => {
+            if index < m.ui.conversations.len() { m.ui.selected = .Some(index) }
+            m.ui.sheet = .None
+            m.ui.confirm_delete = .None
+        }
+        .AskDelete { id, .. } => m.ui.confirm_delete = .Some(id)
+        .CancelDelete { .. } => m.ui.confirm_delete = .None
+        .ConfirmDelete { id, .. } => delete_conversation(mut m, id)
+        .Composer { change } => m.ui.composer.apply_change(change)
+        .Paste => m.effects.push(.Paste)
+        // Send and Stop are one button, so the second half of a double click lands on the other one.
+        .Send => if !just_now(m.stopped_ms, now_ms) { send(mut m, now_ms) }
+        .Stop => if m.ui.replying && !just_now(.Some(m.sent_ms), now_ms) {
+            m.stopped_ms = .Some(now_ms)
+            stop_reply(mut m, now_ms)
+        }
+        .ChooseFolder => if m.ui.selected is .None { m.effects.push(.PickFolder) }
+        .ClearFolder => m.ui.folder = ""
+        .AnswerChange { spot, call, allow } => answer_change(mut m, spot, call, allow, now_ms)
+        .CopyText { text } => m.effects.push(.Copy { text })
+        .OpenSheet { sheet } => m.ui.sheet = sheet
+        .CloseSheet => m.ui.sheet = .None
+        .PickModel { index } => pick_model(mut m, index, now_ms)
+        .RescanModels => m.effects.push(.Rescan)
+        .ToggleThinking => toggle_thinking(mut m, now_ms)
+        .DismissNotice => m.ui.notice = ""
+        .Quit => {
+            // An unanswered question is on disk since it was sent. Stopping would move it to the composer,
+            // which nobody will see again.
+            if !unanswered(m) { stop_reply(mut m, now_ms) }
+            m.effects.push(.Quit)
+        }
+        .Scroll { to } => m.ui.scroll = to
+        .ToggleReasoning { spot, scroll } => {
+            m.ui.open_reasoning = if m.ui.open_reasoning == .Some(spot) { .None } else { .Some(spot) }
+            m.ui.scroll = scroll
+        }
+        .ToggleCall { at, scroll } => {
+            m.ui.open_call = if m.ui.open_call == .Some(at) { .None } else { .Some(at) }
+            m.ui.scroll = scroll
+        }
+        .Blink => m.ui.composer.blink()
+        _ => {}
+    }
+}
+
+/// Whether `then` is so recent that a click now is the second half of a double click. A clock that was
+/// set back doesn't count.
+priv fn just_now(then: Option<u64>, now_ms: u64) -> bool {
+    let .Some(t) = then else { return false }
+    now_ms >= t && now_ms - t < DOUBLE_CLICK_MS
+}
+
+/// Sends the composer's text, starting the engine first if it isn't running.
+priv fn send(mut m: app.Model, now_ms: u64) {
+    if m.ui.replying { return }
+    let text = m.ui.composer.value.trim().clone()
+    if text.is_empty() { return }
+    let .Some(model_ix) = m.ui.model else {
+        m.ui.sheet = .Models
+        m.ui.notice = "Choose a model first."
+        return
+    }
+    let path = m.ui.models[model_ix].path.clone()
+    let at = open_conversation(mut m, text, now_ms)
+    m.ui.conversations[at].model_path = path.clone()
+    m.ui.conversations[at].updated_ms = now_ms
+    m.ui.conversations[at].messages.push(domain.ChatMessage { role: .User, text: text.clone() })
+    m.effects.push(.SaveConversation { conversation: m.ui.conversations[at].clone() })
+    m.ui.conversations[at].messages.push(domain.ChatMessage { role: .Assistant, text: "" })
+    m.ui.composer.clear()
+    m.ui.scroll = .Bottom
+    m.ui.notice = ""
+    m.ui.replying = true
+    m.sent_ms = now_ms
+    m.steps = 0u64
+    m.ui.replying_in = m.ui.conversations[at].id
+    match m.ui.engine {
+        .Ready { .. } => ask(mut m, now_ms)
+        .Starting => m.waiting = true
+        _ => {
+            m.waiting = true
+            start_engine(mut m, path)
+        }
+    }
+}
+
+/// The selected conversation moved to the top of the list, or a new one. Returns its position.
+priv fn open_conversation(mut m: app.Model, first_text: str, now_ms: u64) -> u64 {
+    if m.ui.selected is .Some(ix) && ix < m.ui.conversations.len() {
+        let c = m.ui.conversations.remove(ix) catch { NotFound { .. } => return 0u64 }
+        put_first(mut m.ui.conversations, move c)
+    } else {
+        // Two chats made in the same millisecond must not share an id.
+        let id = now_ms
+        while m.find(id) is .Some(_) { id += 1u64 }
+        let c = domain.Conversation { id, title: store.title_from(first_text), updated_ms: now_ms, folder: std.mem.take(mut m.ui.folder) }
+        put_first(mut m.ui.conversations, move c)
+    }
+    m.ui.selected = .Some(0u64)
+    0u64
+}
+
+priv fn put_first(mut list: Vec<domain.Conversation>, move c: domain.Conversation) {
+    list.push(move c)
+    let i = list.len() - 1u64
+    while i > 0u64 {
+        list.swap(i, i - 1u64)
+        i -= 1u64
+    }
+}
+
+priv fn start_engine(mut m: app.Model, path: str) {
+    m.ui.engine = .Starting
+    m.effects.push(.StartEngine { model_path: path.clone() })
+}
+
+/// Hands the running conversation, without its empty last reply, to the engine.
+priv fn ask(mut m: app.Model, now_ms: u64) {
+    m.waiting = false
+    let .Some(at) = m.find(m.ui.replying_in) else { return }
+    let c = m.ui.conversations[at].clone()
+    c.messages.truncate(c.messages.len() - 1u64)
+    m.asked_ms = now_ms
+    m.first_ms = 0u64
+    m.pieces = 0u64
+    m.steps += 1u64
+    m.effects.push(.Ask { conversation: move c })
+}
+
+/// Ends the running reply. Keeps what was written, or puts the question back if nothing was.
+priv fn finish(mut m: app.Model, now_ms: u64, stopped: bool) {
+    if !m.ui.replying { return }
+    drop_queued_work(mut m)
+    m.ui.replying = false
+    m.waiting = false
+    let .Some(at) = m.find(m.ui.replying_in) else { return }
+    let last = m.ui.conversations[at].messages.len() - 1u64
+    if no_answer(m.ui.conversations[at]) {
+        take_back_question(mut m, at)
+        return
+    }
+    if is_blank(m.ui.conversations[at].messages[last]) {
+        // The model had already worked on this question. Only the step that wrote nothing goes.
+        m.ui.conversations[at].messages.truncate(last)
+        last -= 1u64
+    } else {
+        time_step(mut m, at, now_ms)
+    }
+    m.ui.conversations[at].messages[last].stopped = stopped
+    refuse_open_calls(mut m.ui.conversations[at], "Not done: the user stopped the reply.")
+    m.ui.conversations[at].updated_ms = now_ms
+    m.effects.push(.SaveConversation { conversation: m.ui.conversations[at].clone() })
+}
+
+/// Whether the running reply has nothing to show for its question yet.
+priv fn unanswered(m: app.Model) -> bool {
+    if !m.ui.replying { return false }
+    let .Some(at) = m.find(m.ui.replying_in) else { return false }
+    no_answer(m.ui.conversations[at])
+}
+
+/// Whether the chat ends with a question and an empty reply.
+priv fn no_answer(c: domain.Conversation) -> bool {
+    let n = c.messages.len()
+    n > 0u64 && is_blank(c.messages[n - 1u64]) && (n == 1u64 || c.messages[n - 2u64].role == .User)
+}
+
+priv fn is_blank(msg: domain.ChatMessage) -> bool { msg.text.is_empty() && msg.reasoning.is_empty() && msg.calls.is_empty() }
+
+/// Notes how long the last message took to write. The time a change then waits for the user doesn't count.
+priv fn time_step(mut m: app.Model, at: u64, now_ms: u64) {
+    let last = m.ui.conversations[at].messages.len() - 1u64
+    if m.ui.conversations[at].messages[last].total_ms > 0u64 { return }
+    m.ui.conversations[at].messages[last].total_ms = now_ms - std.num.min(m.asked_ms, now_ms)
+    m.ui.conversations[at].messages[last].first_token_ms = m.first_ms - std.num.min(m.asked_ms, m.first_ms)
+}
+
+/// Undoes a question that got no answer: the text returns to the composer, above anything typed since.
+priv fn take_back_question(mut m: app.Model, at: u64) {
+    let blank = m.ui.conversations[at].messages.len() - 1u64
+    m.ui.conversations[at].messages.truncate(blank)
+    let question = m.ui.conversations[at].messages.pop() catch { NotFound { .. } => return }
+    let typed = m.ui.composer.value.clone()
+    m.ui.composer.set(if typed.trim().is_empty() { question.text } else { "${question.text}\n\n$typed" })
+    if m.ui.conversations[at].messages.is_empty() {
+        let id = m.ui.conversations[at].id
+        if m.ui.selected == .Some(at) { m.ui.folder = m.ui.conversations[at].folder.clone() }
+        remove_at(mut m, at)
+        m.effects.push(.DeleteConversation { id })
+    } else {
+        m.effects.push(.SaveConversation { conversation: m.ui.conversations[at].clone() })
+    }
+}
+
+/// Removes a conversation and keeps the selection on the same chat.
+priv fn remove_at(mut m: app.Model, at: u64) {
+    if at >= m.ui.conversations.len() { return }
+    m.ui.conversations.remove(at) catch { NotFound { .. } => return }
+    if m.ui.selected is .Some(sel) {
+        if sel == at { m.ui.selected = .None } else if sel > at { m.ui.selected = .Some(sel - 1u64) }
+    }
+}
+
+priv fn stop_reply(mut m: app.Model, now_ms: u64) {
+    if !m.ui.replying { return }
+    if !m.waiting { m.effects.push(.HangUp) }
+    finish(mut m, now_ms, true)
+}
+
+priv fn delete_conversation(mut m: app.Model, id: u64) {
+    m.ui.confirm_delete = .None
+    let .Some(at) = m.find(id) else { return }
+    if m.ui.replying && m.ui.replying_in == id {
+        drop_queued_work(mut m)
+        if !m.waiting { m.effects.push(.HangUp) }
+        m.ui.replying = false
+        m.waiting = false
+    }
+    remove_at(mut m, at)
+    m.effects.push(.DeleteConversation { id })
+}
+
+priv fn pick_model(mut m: app.Model, index: u64, now_ms: u64) {
+    if index >= m.ui.models.len() || !(m.ui.models[index].support is .Ready) { return }
+    m.ui.sheet = .None
+    m.ui.notice = ""
+    let same = m.ui.model == .Some(index)
+    if same && (m.ui.engine is .Ready { .. } || m.ui.engine is .Starting) { return }
+    m.ui.model = .Some(index)
+    let path = m.ui.models[index].path.clone()
+    m.settings.last_model_path = path.clone()
+    m.effects.push(.SaveSettings)
+    restart_engine(mut m, path, now_ms)
+}
+
+/// The engine reads the thinking switch only when it starts, so changing it restarts the engine.
+priv fn toggle_thinking(mut m: app.Model, now_ms: u64) {
+    m.ui.thinking = !m.ui.thinking
+    m.settings.thinking = m.ui.thinking
+    m.effects.push(.SaveSettings)
+    if m.ui.engine is .Stopped || m.ui.engine is .Failed { .. } { return }
+    if m.ui.model is .Some(ix) { restart_engine(mut m, m.ui.models[ix].path.clone(), now_ms) }
+}
+
+priv fn restart_engine(mut m: app.Model, path: str, now_ms: u64) {
+    stop_reply(mut m, now_ms)
+    if !(m.ui.engine is .Stopped) { m.effects.push(.StopEngine) }
+    start_engine(mut m, path)
+}
+
+/// The engine has loaded the model and answers on `port`.
+pub fn engine_ready(mut m: app.Model, port: u16, now_ms: u64) {
+    m.ui.engine = .Ready { port }
+    if m.waiting { ask(mut m, now_ms) }
+}
+
+/// The engine stopped by itself.
+pub fn engine_exited(mut m: app.Model, reason: str, now_ms: u64) {
+    m.ui.engine = .Failed { message: reason.clone() }
+    m.ui.notice = reason.clone()
+    if m.ui.replying {
+        if !m.waiting { m.effects.push(.HangUp) }
+        finish(mut m, now_ms, true)
+    }
+}
+
+/// One decoded piece of the running reply.
+pub fn reply_event(mut m: app.Model, move ev: wire.Event, now_ms: u64) {
+    if !m.ui.replying || m.waiting { return }
+    let .Some(at) = m.find(m.ui.replying_in) else { return }
+    let last = m.ui.conversations[at].messages.len() - 1u64
+    match move ev {
+        .Text { text } => {
+            note_piece(mut m, now_ms)
+            // Models put blank lines between their thinking and the reply.
+            let piece = if m.ui.conversations[at].messages[last].text.is_empty() { text.trim_start().clone() } else { text }
+            m.ui.conversations[at].messages[last].text.push(piece)
+        }
+        .Reasoning { text } => {
+            note_piece(mut m, now_ms)
+            m.ui.conversations[at].messages[last].reasoning.push(text)
+        }
+        .Usage { completion_tokens } => m.ui.conversations[at].messages[last].tokens = completion_tokens
+        .Call { id, name, arguments } => {
+            note_piece(mut m, now_ms)
+            let n = m.ui.conversations[at].messages[last].calls.len()
+            let named = if id.is_empty() { "call_$n" } else { id }
+            m.ui.conversations[at].messages[last].calls.push(domain.ToolCall { id: named, name, arguments })
+        }
+        .Done { reason } => {
+            if !m.ui.conversations[at].folder.is_empty() && reason != "length" { rescue_calls(mut m.ui.conversations[at].messages[last]) }
+            if !m.ui.conversations[at].messages[last].calls.is_empty() && !m.ui.conversations[at].folder.is_empty() {
+                time_step(mut m, at, now_ms)
+                next_call(mut m, now_ms)
+                return
+            }
+            if reason == "length" { m.ui.notice = "The reply reached its length limit, so it is cut off." }
+            finish(mut m, now_ms, false)
+        }
+        .Failed { message } => {
+            m.ui.notice = message
+            finish(mut m, now_ms, true)
+        }
+        .Status { .. } => {}
+    }
+}
+
+priv fn note_piece(mut m: app.Model, now_ms: u64) {
+    if m.pieces == 0u64 { m.first_ms = now_ms }
+    m.pieces += 1u64
+}
+
+/// Replaces the model list, keeping the chosen model if it is still there. If it is gone, its engine
+/// stops too, so the model on screen is always the one that answers.
+pub fn set_models(mut m: app.Model, move models: Vec<domain.ModelInfo>, now_ms: u64) {
+    let had = m.ui.model is .Some(_)
+    let want = if m.ui.model is .Some(ix) { m.ui.models[ix].path.clone() } else { m.settings.last_model_path.clone() }
+    m.ui.models = move models
+    m.ui.model = .None
+    let kept = false
+    for i in 0..m.ui.models.len() {
+        if !(m.ui.models[i].support is .Ready) { continue }
+        if m.ui.model is .None { m.ui.model = .Some(i) }
+        if m.ui.models[i].path == want { m.ui.model = .Some(i); kept = true }
+    }
+    if had && !kept && !(m.ui.engine is .Stopped) {
+        stop_reply(mut m, now_ms)
+        m.effects.push(.StopEngine)
+        m.ui.engine = .Stopped
+    }
+}

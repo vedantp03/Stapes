@@ -1,0 +1,11 @@
+/// Stapes's window: what it shows, and the messages it sends. No I/O.
+Package {
+    name: "view"
+    caps: []
+    deps: [
+        Dep { name: "domain", source: .Path { path: "../domain" } }
+        Dep { name: "md", source: .Blood }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+}

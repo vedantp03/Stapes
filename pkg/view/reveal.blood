@@ -1,0 +1,228 @@
+/// Shows text that can't be trusted. A path or a file's text comes from a model, and the user decides
+/// by what they see, so a character that would hide, turn around or cover others is drawn as its code.
+namespace view
+
+/// How a space is drawn where it could be overlooked.
+priv const DOT: str = "\u{00B7}"
+/// The most characters drawn on top of each other. No written language needs more.
+priv const MOST_STACKED: u64 = 8
+
+/// Whether nothing would show for this character, or something other than what is there. Private
+/// characters count too, because what they look like depends on the fonts on this Mac.
+priv fn is_hidden(c: u32) -> bool {
+    if c < 0x20 || c >= 0x7F && c <= 0xA0 { return true }
+    if c < 0x34F { return c == 0xAD }
+    c is 0x34F | 0x61C | 0x115F | 0x1160 | 0x1680 | 0x17B4 | 0x17B5 | 0x2800 | 0x3000 | 0x3164 | 0xFEFF | 0xFFA0 | 0x16FE4 | 0x1D159
+        || c >= 0x180B && c <= 0x180F || c >= 0x2000 && c <= 0x200F || c >= 0x2028 && c <= 0x202F || c >= 0x205F && c <= 0x206F
+        || c >= 0xE000 && c <= 0xF8FF || c >= 0xFE00 && c <= 0xFE0F || c >= 0xFFF0 && c <= 0xFFFF && c != 0xFFFD
+        || c >= 0x1BCA0 && c <= 0x1BCA3 || c >= 0x1D173 && c <= 0x1D17A || c >= 0xE0000
+}
+
+/// Such as "U+202E".
+priv fn code_of(c: u32) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = "U+"
+    let place: u64 = if c > 0xFFFFF { 6 } else if c > 0xFFFF { 5 } else { 4 }
+    while place > 0 {
+        place -= 1
+        let d = ((c >> (place * 4).to_u32()) & 15).to_u64()
+        out.push(digits[d..d + 1])
+    }
+    out
+}
+
+/// What `reveal` made of a text.
+@derive(Eq, Show)
+priv struct Revealed {
+    rich: Rich = Rich {}
+    /// Some characters are drawn as codes.
+    coded: bool = false
+}
+
+priv fn append(mut r: Rich, text: str, face: Face) {
+    if text.is_empty() { return }
+    let from = r.text.len()
+    r.text.push(text)
+    r.spans.push(Span { from, to: r.text.len(), face })
+}
+
+/// Whether the width of this character is known. One that isn't could run past the edge and be cut off.
+priv fn is_measured(w: Widths, c: u32) -> bool { c < 0x80 || is_wide(c) || is_emoji(c) || find_other(w, c) is .Some(_) }
+
+/// Splits the spans so that each run of right-to-left words stands alone. Otherwise the text system would
+/// also turn around the signs and digits between two such words, and code would read as something else.
+priv fn keep_order(mut r: Rich) {
+    let spans: Vec<Span> = []
+    for s in r.spans {
+        let from = s.from
+        let i = s.from
+        let turned = false
+        while i < s.to {
+            let (c, len) = ui.utf8_scalar(r.text, i, s.to)
+            let next = i + len
+            let now = if c < 0x80 { turned && c == ' ' && next < s.to && turns(ui.utf8_scalar(r.text, next, s.to).0) } else {
+                turns(c) || turned && ui.tokens.bidi_class(c) == ui.tokens.BIDI_NSM
+            }
+            if now != turned {
+                if i > from { spans.push(Span { from, to: i, ..s }) }
+                from = i
+                turned = now
+            }
+            i = next
+        }
+        if s.to > from { spans.push(Span { from, ..s }) }
+    }
+    r.spans = move spans
+}
+
+/// Whether a letter is written right to left.
+priv fn turns(c: u32) -> bool {
+    let class = ui.tokens.bidi_class(c)
+    class == ui.tokens.BIDI_R || class == ui.tokens.BIDI_AL
+}
+
+/// A name or a path on one line, in `face`. Spaces that could be overlooked are codes too. `w` must have
+/// learned the text.
+priv fn reveal_name(w: Widths, text: str, face: Face) -> Revealed {
+    let out = Revealed {}
+    let n = text.len()
+    let end = before_spaces(text, 0, n)
+    let run: u64 = 0
+    let i: u64 = 0
+    let pile = Pile {}
+    while i < n {
+        let (c, len) = ui.utf8_scalar(text, i, n)
+        let odd_space = c == ' ' && (i == 0 || i >= end || text.byte(i - 1) == ' ')
+        if odd_space || is_hidden(c) || !is_measured(w, c) || piled(mut pile, text, i) {
+            append(mut out.rich, text[run..i], face)
+            append(mut out.rich, code_of(c), .Hidden)
+            out.coded = true
+            run = i + len
+        }
+        i += len
+    }
+    append(mut out.rich, text[run..n], face)
+    keep_order(mut out.rich)
+    out
+}
+
+/// One line of a file, without its line break. From byte `marks_from` on, spaces show as dots. Tabs
+/// show as arrows when `arrows`, and as spaces otherwise. `w` must have learned the text.
+priv fn reveal_line(w: Widths, text: str, marks_from: u64, arrows: bool) -> Revealed {
+    let out = Revealed {}
+    let n = text.len()
+    let run: u64 = 0
+    let i: u64 = 0
+    let pile = Pile {}
+    while i < n {
+        let b = text.byte(i)
+        if b > 0x20 && b < 0x7F || b == 0x20 && i < marks_from { i += 1; continue }
+        let (c, len) = ui.utf8_scalar(text, i, n)
+        if c == '\t' || c == ' ' {
+            append(mut out.rich, text[run..i], .Mono)
+            if c == ' ' { append(mut out.rich, DOT, .Mark) } else if arrows { append(mut out.rich, "\u{2192}   ", .Mark) } else { append(mut out.rich, TAB, .Mono) }
+            run = i + len
+        } else if is_hidden(c) || !is_measured(w, c) || piled(mut pile, text, i) {
+            append(mut out.rich, text[run..i], .Mono)
+            append(mut out.rich, code_of(c), .Hidden)
+            out.coded = true
+            run = i + len
+        }
+        i += len
+    }
+    append(mut out.rich, text[run..n], .Mono)
+    keep_order(mut out.rich)
+    out
+}
+
+/// Wraps text from `reveal_line` or `reveal_name` so that the spaces at the end of a row show, as dots.
+/// Without them "a/ b" and "a/b" look the same when the row ends between the two. Dots that don't fit behind
+/// the last word get rows of their own. Returns the text with the dots, and its lines. `w` must have learned `DOT`.
+priv fn wrap_marked(w: Widths, r: Rich, pt: f32, width: f32) -> (Rich, Vec<Line>) {
+    let out = Rich {}
+    let rows: Vec<(u64, u64)> = []
+    let dot = advance(w, DOT, 0, .Mark) * scale_of(pt)
+    let span: u64 = 0
+    // Narrower by one dot, so that a single space always fits behind the word before it.
+    for part in wrap(w, r.text, r.spans, pt, width - dot) {
+        let from = out.text.len()
+        for s in part.segs { append(mut out, r.text[s.from..s.to], s.face) }
+        let at = before_spaces(r.text, part.from, part.to)
+        let rest = width - part.w + (part.to - at).to_f32() * dot
+        while span < r.spans.len() && r.spans[span].to <= at { span += 1 }
+        // The room behind an arrow and the space before a path are not in the text itself.
+        if span < r.spans.len() && r.spans[span].face is .Mark | .Strong { at = std.num.min<u64>(r.spans[span].to, part.to) }
+        let left = part.to - at
+        let fit = std.num.max<u64>((rest / dot).to_u64(), 1)
+        while left > fit {
+            append(mut out, DOT.repeat(fit), .Mark)
+            rows.push((from, out.text.len()))
+            from = out.text.len()
+            left -= fit
+            fit = std.num.max<u64>((width / dot).to_u64(), 1)
+        }
+        append(mut out, DOT.repeat(left), .Mark)
+        rows.push((from, out.text.len()))
+    }
+    let lines = [cut_line(out.text, out.spans, row.0, row.1, 0.0) for row in rows]
+    (out, lines)
+}
+
+/// Counts the characters that share one place on the line.
+@derive(Copy)
+priv struct Pile { end: u64 = 0, count: u64 = 0 }
+
+/// Whether the character at `at` would be one too many in its place. Ask for each in turn.
+priv fn piled(mut p: Pile, text: str, at: u64) -> bool {
+    if text.byte(at) < 0x80 { return false }
+    if at >= p.end { p.end = next_char(text, at); p.count = 0 }
+    p.count += 1
+    p.count > MOST_STACKED
+}
+
+/// `r` on one line of `width` points, with its middle left out when it is too long. The end gets more
+/// room than the start, because that is where a path has the file's name.
+priv fn shorten(w: Widths, r: Rich, pt: f32, width: f32) -> Rich {
+    let rest = room_of(w, r, pt, 0, r.text.len())
+    if rest <= width { return r.clone() }
+    let room = width - w.wide * scale_of(pt)
+    // The start goes up to `a`, and the end begins at `b`.
+    let (a, b) = (0u64, r.text.len())
+    let x: f32 = 0.0
+    for s in r.spans {
+        let sides = if is_chip(s.face) { 2.0 * CHIP_PAD } else { 0.0 }
+        x += sides
+        let at = s.from
+        while at < s.to {
+            if rest <= room * 2.0 / 3.0 && at < b { b = at }
+            let step = advance(w, r.text, at, s.face) * scale_of(pt)
+            let next = next_char(r.text, at)
+            x += step
+            rest -= step
+            if x <= room / 3.0 { a = next }
+            at = next
+        }
+        rest -= sides
+        if b < s.to { break }
+    }
+    let out = Rich {}
+    for s in r.spans { if s.from < a { append(mut out, r.text[s.from..std.num.min<u64>(s.to, a)], s.face) } }
+    append(mut out, "\u{2026}", .Faint)
+    for s in r.spans { if s.to > b { append(mut out, r.text[std.num.max<u64>(s.from, b)..s.to], s.face) } }
+    out
+}
+
+/// The width of bytes `from..to` of `r` on one line.
+priv fn room_of(w: Widths, r: Rich, pt: f32, from: u64, to: u64) -> f32 {
+    let x: f32 = 0.0
+    for s in r.spans {
+        let at = std.num.max<u64>(s.from, from)
+        let end = std.num.min<u64>(s.to, to)
+        if at < end && is_chip(s.face) { x += 2.0 * CHIP_PAD }
+        while at < end {
+            x += advance(w, r.text, at, s.face) * scale_of(pt)
+            at = next_char(r.text, at)
+        }
+    }
+    x
+}

@@ -1,0 +1,102 @@
+namespace wire
+
+/// The part of a request after its headers.
+priv fn body_of(request: std.bytes.Bytes) -> str fails { NotFound, std.Malformed } {
+    request.to_str()?.split_once("\r\n\r\n")?.after
+}
+
+priv fn turn(role: domain.Role, text: str) -> domain.ChatMessage {
+    domain.ChatMessage { role, text: text.clone() }
+}
+
+test "a chat request is exactly what the engine expects" {
+    let request = wire.chat_request(8123, [turn(.User, "Hi")], wire.ChatOptions { max_tokens: 256, thinking: false })
+    let body = """
+        {"model":"local","stream":true,"stream_options":{"include_usage":true},"max_tokens":256,"chat_template_kwargs":{"enable_thinking":false},"messages":[{"role":"user","content":"Hi"}]}
+        """
+    let head = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:8123\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: ${body.trim().len()}\r\n\r\n"
+    assert request.to_str()? == "$head${body.trim()}"
+}
+
+test "a health request has no body" {
+    let request = wire.health_request(8123).to_str()?
+    assert request == "GET /health HTTP/1.1\r\nHost: 127.0.0.1:8123\r\nConnection: close\r\n\r\n"
+}
+
+test "any text survives the trip through JSON" {
+    let nasty = "say \"hi\"\\ \r\n\ttab \x00\x01\x1f\x7f </script> h\u{e9}llo \u{1f30a}\u{1f468}\u{200d}\u{1f469} \u{2028}"
+    let request = wire.chat_request(1, [turn(.User, nasty)], wire.ChatOptions { max_tokens: 1, thinking: false })
+    let body = body_of(request)?
+    let sent = std.json.Cursor.new(body).field("messages")?.index(0)?.field("content")?.as_str()?
+    assert sent == nasty
+    // No raw control character may appear inside JSON.
+    for b in std.bytes.of_str(body) { assert b >= 32 }
+}
+
+test "the length counts bytes, not characters" {
+    let request = wire.chat_request(1, [turn(.User, "\u{1f30a}\u{1f30a}\u{1f30a}")], wire.ChatOptions { max_tokens: 1, thinking: false })
+    assert request.to_str()?.contains("\r\nContent-Length: ${body_of(request)?.len()}\r\n")
+}
+
+test "turns keep their order and the model's old thinking stays private" {
+    let answer = domain.ChatMessage { role: .Assistant, text: "Paris.", reasoning: "SECRET PLAN", tokens: 9 }
+    let turns = [turn(.User, "Capital of France?"), answer, turn(.User, "And Spain?")]
+    let body = body_of(wire.chat_request(1, turns, wire.ChatOptions { max_tokens: 1, thinking: true }))?
+    assert !body.contains("SECRET") && !body.contains("reasoning")
+    assert body.contains("\"enable_thinking\":true")
+    let messages = std.json.Cursor.new(body).field("messages")?
+    assert messages.index(0)?.field("role")?.as_str()? == "user"
+    assert messages.index(1)?.field("role")?.as_str()? == "assistant"
+    assert messages.index(1)?.field("content")?.as_str()? == "Paris."
+    assert messages.index(2)?.field("content")?.as_str()? == "And Spain?"
+}
+
+test "a chat with a folder sends its tools, its instructions, and what became of each call" {
+    let call = domain.ToolCall { id: "call_1", name: "read_file", arguments: "{\"path\":\"a \\\"b\\\".txt\"}", state: .Done, result: "line 1\nline 2" }
+    let no = domain.ToolCall { id: "call_2", name: "write_file", arguments: "not json", state: .Refused, result: "The user said no." }
+    let work = domain.ChatMessage { role: .Assistant, text: "", reasoning: "SECRET", calls: [call, no] }
+    let opts = wire.ChatOptions { max_tokens: 9, thinking: false, system: "Be \"brief\".", tools: "[{\"type\":\"function\"}]" }
+    let body = body_of(wire.chat_request(1, [turn(.User, "Read it"), work], opts))?
+    assert !body.contains("SECRET")
+    let c = std.json.Cursor.new(body)
+    assert c.field("tools")?.index(0)?.field("type")?.as_str()? == "function"
+    let m = c.field("messages")?
+    assert m.index(0)?.field("role")?.as_str()? == "system"
+    assert m.index(0)?.field("content")?.as_str()? == "Be \"brief\"."
+    assert m.index(1)?.field("content")?.as_str()? == "Read it"
+    let sent = m.index(2)?.field("tool_calls")?
+    assert sent.index(0)?.field("id")?.as_str()? == "call_1"
+    assert sent.index(0)?.field("type")?.as_str()? == "function"
+    assert sent.index(0)?.field("function")?.field("name")?.as_str()? == "read_file"
+    assert sent.index(0)?.field("function")?.field("arguments")?.as_str()? == "{\"path\":\"a \\\"b\\\".txt\"}"
+    assert sent.index(1)?.field("function")?.field("arguments")?.as_str()? == "{}"
+    assert m.index(3)?.field("role")?.as_str()? == "tool"
+    assert m.index(3)?.field("tool_call_id")?.as_str()? == "call_1"
+    assert m.index(3)?.field("content")?.as_str()? == "line 1\nline 2"
+    assert m.index(4)?.field("tool_call_id")?.as_str()? == "call_2"
+    assert m.index(4)?.field("content")?.as_str()? == "The user said no."
+}
+
+test "arguments that aren't JSON go to the engine as an empty object" {
+    // llama.blood answers 400 to the first two.
+    for (written, want) in [("not json", "{}"), ("{\"path\": \"a.t", "{}"), ("", "{}"), ("{}", "{}"), ("[1]", "[1]"), ("{\"path\": \"a\"}", "{\"path\": \"a\"}")] {
+        let call = domain.ToolCall { id: "call_1", name: "read_file", arguments: written.clone(), state: .Failed, result: "Send JSON." }
+        let work = domain.ChatMessage { role: .Assistant, text: "", calls: [call] }
+        let body = body_of(wire.chat_request(1, [turn(.User, "Read it"), work], wire.ChatOptions { max_tokens: 9, thinking: false }))?
+        let sent = std.json.Cursor.new(body).field("messages")?.index(1)?.field("tool_calls")?.index(0)?.field("function")?.field("arguments")?.as_str()?
+        std.test.assert_eq_str(written, sent, want)
+    }
+}
+
+test "a plain chat mentions no tools" {
+    let body = body_of(wire.chat_request(1, [turn(.User, "Hi")], wire.ChatOptions { max_tokens: 9, thinking: false }))?
+    assert !body.contains("tool") && !body.contains("system")
+}
+
+test "the temperature is written as a decimal, and only when asked for" {
+    for (t, want) in [(5u64, "0.05"), (20, "0.20"), (100, "1.00")] {
+        let body = body_of(wire.chat_request(1, [turn(.User, "Hi")], wire.ChatOptions { max_tokens: 9, thinking: false, temperature: .Some(t) }))?
+        assert body.contains(",\"temperature\":$want}")
+    }
+    assert !body_of(wire.chat_request(1, [turn(.User, "Hi")], wire.ChatOptions { max_tokens: 9, thinking: false }))?.contains("temperature")
+}

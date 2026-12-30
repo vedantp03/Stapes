@@ -1,0 +1,36 @@
+/// Where the keyboard goes when a message takes away the control it was on.
+namespace view
+
+/// The control that `msg` moves the keyboard to, if any. `app` asks before it carries out `msg`, and
+/// passes the answer to `cmds.focus`. After the mouse that is the composer, so typing goes on there.
+pub fn focus_after(s: view.State, msg: view.Msg) -> Option<ui.Id> {
+    let chats = ui.key("root").child("window").child("sidebar").child("chats")
+    match msg {
+        .NewChat | .Write | .ChooseFolder | .ClearFolder => .Some(view.composer_id())
+        // Send turns into Stop under the keyboard, where the next space typed would end the reply.
+        .Send | .Stop | .ToggleThinking => .Some(view.composer_id())
+        // The next change must not find the keyboard on its Allow button.
+        .AnswerChange { .. } => .Some(view.composer_id())
+        .AskDelete { id, keyed } => if keyed { .Some(chats.child("confirm").index(id).child("no")) } else { .None }
+        .CancelDelete { keyed } => {
+            let .Some(id) = s.confirm_delete else { return .None }
+            .Some(if keyed { chats.child("chat").index(id).child("delete") } else { view.composer_id() })
+        }
+        .ConfirmDelete { id, keyed } => {
+            if keyed && neighbour(s, id) is .Some(next) { return .Some(chats.child("chat").index(next)) }
+            .Some(view.composer_id())
+        }
+        _ => .None
+    }
+}
+
+/// The chat listed after the one with this id, or before it when it is the last.
+priv fn neighbour(s: view.State, id: u64) -> Option<u64> {
+    let n = s.conversations.len()
+    for i in 0..n {
+        if s.conversations[i].id != id { continue }
+        if i + 1 < n { return .Some(s.conversations[i + 1].id) }
+        return if i > 0 { .Some(s.conversations[i - 1].id) } else { .None }
+    }
+    .None
+}

@@ -1,0 +1,6 @@
+/// Starts, watches and stops the engine program, and owns the sockets that talk to it.
+Package {
+    name: "engine"
+    caps: []
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process]
+}

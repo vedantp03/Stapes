@@ -1,0 +1,273 @@
+/// The message being written: its text, cursor and undo history. Blood's own text field holds one
+/// line and drops line breaks, so the composer draws this instead. The window sends an `Edit` for
+/// each key, click or paste, and `app` applies it.
+namespace view
+
+/// Offsets are bytes into `Draft.value`.
+@derive(Eq, Show)
+pub enum Edit {
+    /// Puts `text` in place of the selection.
+    Insert { text: str }
+    /// Puts `text` in place of what is between two places.
+    Replace { from: u64, to: u64, text: str }
+    /// Moves the cursor. `goal` is where it wants to be across the line, kept while it moves up or
+    /// down past shorter lines.
+    Select { anchor: u64, caret: u64, goal: Option<f32> }
+    /// The mouse went down. Until `Release`, moving it selects.
+    Press { anchor: u64, caret: u64 }
+    Release
+    /// What an input method is still composing at the cursor. Empty when it ends.
+    Compose { text: str }
+    Undo
+    Redo
+    /// Shows the text from line `to`. The cursor may go out of sight.
+    Scroll { to: f32 }
+    Focus { on: bool }
+}
+
+/// One edit, and the first line on screen when it was made.
+@derive(Eq, Show)
+pub struct Change {
+    pub act: view.Edit
+    pub top: f32
+}
+
+/// One undoable step: at `at`, `old` became `new`.
+priv struct Step {
+    at: u64
+    old: str
+    new: str
+    /// The selection before the step.
+    anchor: u64
+    caret: u64
+}
+
+/// History kept at most, in steps and in bytes.
+priv const MOST_STEPS: u64 = 200
+priv const MOST_HISTORY: u64 = 4_000_000
+
+pub struct Draft {
+    pub value: str = ""
+    /// The selection runs from `anchor` to `caret`, in either order. The cursor is at `caret`.
+    pub anchor: u64 = 0
+    pub caret: u64 = 0
+    /// Goes up with every change.
+    pub rev: u64 = 0
+    pub focused: bool = false
+    priv composing: str = ""
+    priv dragging: bool = false
+    priv goal: Option<f32> = .None
+    /// The first line on screen, and whether the wheel took it away from the cursor.
+    priv top: f32 = 0.0
+    priv adrift: bool = false
+    priv done: Vec<Step> = []
+    priv undone: Vec<Step> = []
+    /// The next typed character may join the last step.
+    priv joining: bool = false
+    /// Blinks since the last change.
+    priv beat: u64 = 0
+}
+
+/// Replaces everything, as when a question comes back. The cursor goes to the end.
+pub fn Draft.set(mut d: view.Draft, text: str) {
+    d.value = tidy(text)
+    d.anchor = d.value.len()
+    d.caret = d.anchor
+    d.composing = ""
+    d.dragging = false
+    d.goal = .None
+    d.top = 0.0
+    d.adrift = false
+    d.done.clear()
+    d.undone.clear()
+    d.joining = false
+    d.beat = 0
+    d.rev += 1
+}
+
+/// Empties the composer after Send. The cursor stays in it.
+pub fn Draft.clear(mut d: view.Draft) { d.set("") }
+
+/// How often the cursor turns off or on, in milliseconds.
+pub const BLINK_MS: u64 = 530
+
+/// Beats after which the cursor stays on, so that a window nobody types in can sleep. Ten seconds,
+/// and an odd number, because the cursor is off on the even ones.
+priv const LAST_BEAT: u64 = 19
+
+/// Whether the cursor still needs `Msg.Blink`.
+pub fn Draft.blinks(d: view.Draft) -> bool { d.focused && d.beat < LAST_BEAT }
+
+/// Turns the cursor off or on. The first beat after typing leaves it on, because it may come at once.
+pub fn Draft.blink(mut d: view.Draft) { if d.blinks() { d.beat += 1 } }
+
+/// Whether the cursor shows at this moment.
+priv fn cursor_lit(d: view.Draft) -> bool { d.focused && (d.beat == 0 || d.beat % 2 == 1) }
+
+/// Puts text from the clipboard in place of the selection, as one undoable step.
+pub fn Draft.paste(mut d: view.Draft, text: str) {
+    d.beat = 0
+    d.adrift = false
+    d.joining = false
+    insert(mut d, text)
+    d.joining = false
+    d.rev += 1
+}
+
+pub fn Draft.apply_change(mut d: view.Draft, change: view.Change) {
+    d.top = change.top
+    d.beat = 0
+    d.rev += 1
+    match change.act {
+        .Focus { on } => {
+            d.focused = on
+            d.dragging = false
+            d.composing = ""
+            return
+        }
+        .Scroll { to } => {
+            d.top = to
+            d.adrift = true
+            return
+        }
+        .Release => {
+            d.dragging = false
+            return
+        }
+        _ => ()
+    }
+    d.adrift = false
+    d.goal = .None
+    match change.act {
+        .Insert { text } => insert(mut d, text)
+        .Replace { from, to, text } => {
+            d.composing = ""
+            replace(mut d, from, to, tidy(text))
+        }
+        .Select { anchor, caret, goal } => {
+            select(mut d, anchor, caret)
+            d.goal = goal
+        }
+        .Press { anchor, caret } => {
+            select(mut d, anchor, caret)
+            d.dragging = true
+        }
+        .Compose { text } => {
+            // Composing replaces the selection, just as typing does.
+            if !text.is_empty() && d.anchor != d.caret { insert(mut d, "") }
+            d.composing = tidy(text)
+        }
+        .Undo => undo(mut d)
+        .Redo => redo(mut d)
+        _ => ()
+    }
+}
+
+priv fn chosen_from(d: view.Draft) -> u64 { std.num.min<u64>(d.anchor, d.caret) }
+priv fn chosen_to(d: view.Draft) -> u64 { std.num.max<u64>(d.anchor, d.caret) }
+
+priv fn select(mut d: view.Draft, anchor: u64, caret: u64) {
+    let n = d.value.len()
+    d.anchor = ui.edit_snap(d.value, 0, n, anchor)
+    d.caret = ui.edit_snap(d.value, 0, n, caret)
+    d.joining = false
+}
+
+priv fn insert(mut d: view.Draft, text: str) {
+    d.composing = ""
+    replace(mut d, chosen_from(d), chosen_to(d), tidy(text))
+}
+
+/// Swaps bytes `from..to` for `text`, remembers the step and puts the cursor after it.
+priv fn replace(mut d: view.Draft, from: u64, to: u64, text: str) {
+    let n = d.value.len()
+    let a = ui.edit_snap(d.value, 0, n, std.num.min<u64>(from, to))
+    let b = ui.edit_snap(d.value, 0, n, std.num.max<u64>(from, to))
+    if a == b && text.is_empty() { return }
+    let step = Step { at: a, old: "${d.value[a..b]}", new: text.clone(), anchor: d.anchor, caret: d.caret }
+    swap(mut d, a, b, text)
+    d.undone.clear()
+    remember(mut d, move step)
+}
+
+priv fn swap(mut d: view.Draft, from: u64, to: u64, text: str) {
+    let out = "${d.value[0..from]}"
+    out.push(text)
+    out.push(d.value[to..d.value.len()])
+    d.value = move out
+    d.anchor = from + text.len()
+    d.caret = d.anchor
+}
+
+/// Adds a step to the history. Typing joins the word before it, and Backspace the one before that,
+/// so one undo takes back a word rather than a letter.
+priv fn remember(mut d: view.Draft, move step: Step) {
+    let typed = step.old.is_empty() && step.new.len() <= 16 && !std.text.contains(step.new, "\n")
+    let erased = step.new.is_empty() && step.old.len() <= 16
+    let n = d.done.len()
+    if d.joining && n > 0 {
+        let last = n - 1
+        let space = std.text.starts_with(step.new, " ")
+        if typed && !d.done[last].new.is_empty() && d.done[last].at + d.done[last].new.len() == step.at
+            && (space || !std.text.ends_with(d.done[last].new, " ")) {
+            d.done[last].new.push(step.new)
+            return
+        }
+        if erased && d.done[last].new.is_empty() && step.at + step.old.len() == d.done[last].at {
+            let old = step.old.clone()
+            old.push(d.done[last].old)
+            d.done[last].old = move old
+            d.done[last].at = step.at
+            return
+        }
+    }
+    d.joining = typed || erased
+    d.done.push(move step)
+    let bytes: u64 = 0
+    let keep = d.done.len()
+    let from = keep
+    while from > 0 && keep - from < MOST_STEPS {
+        bytes += d.done[from - 1].old.len() + d.done[from - 1].new.len()
+        if bytes > MOST_HISTORY { break }
+        from -= 1
+    }
+    if from > 0 {
+        let kept: Vec<Step> = []
+        for i in from..keep { kept.push(d.done[i].clone()) }
+        d.done = move kept
+    }
+}
+
+priv fn undo(mut d: view.Draft) {
+    d.composing = ""
+    d.joining = false
+    let step = d.done.pop() catch { std.NotFound => return }
+    swap(mut d, step.at, step.at + step.new.len(), step.old)
+    d.anchor = step.anchor
+    d.caret = step.caret
+    d.undone.push(move step)
+}
+
+priv fn redo(mut d: view.Draft) {
+    d.composing = ""
+    d.joining = false
+    let step = d.undone.pop() catch { std.NotFound => return }
+    swap(mut d, step.at, step.at + step.old.len(), step.new)
+    d.done.push(move step)
+}
+
+/// Text as typed or pasted, with one kind of line break and no other control characters.
+priv fn tidy(text: str) -> str {
+    let out = ""
+    let run: u64 = 0
+    let n = text.len()
+    for i in 0..n {
+        let b = text.byte(i)
+        if (b >= 0x20 && b != 0x7F) || b == '\n' || b == '\t' { continue }
+        out.push(text[run..i])
+        if b == '\r' && !(i + 1 < n && text.byte(i + 1) == '\n') { out.push("\n") }
+        run = i + 1
+    }
+    out.push(text[run..n])
+    out
+}

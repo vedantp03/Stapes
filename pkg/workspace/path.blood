@@ -1,0 +1,66 @@
+/// Turns a path from the model into plain names below the project folder, or says what is wrong with it.
+/// Only text is looked at here. Links are dealt with where the names are opened, in `disk.blood`.
+namespace workspace
+
+/// What macOS allows for one name and for a whole path.
+const NAME_MAX: u64 = 255
+const PATH_MAX: u64 = 1000
+
+/// Why something can't be done, in one sentence that tells the model what to do instead.
+@derive(Show)
+priv struct Refusal { reason: str }
+
+/// The names in `path`, from the outermost folder to the last one. "." alone is the project folder.
+///
+/// A name that starts with a dot is refused, whatever follows. That covers "..", ".git", ".ssh" and
+/// ".env" in every letter case, and other hidden files, which often hold secrets or are run by a
+/// shell, an editor or git without anyone asking.
+priv fn path_names(path: str) -> Vec<str> fails { Refusal } {
+    if path.is_empty() { fail Refusal { reason: "Give a path inside the project folder, such as \"src/main.py\"." } }
+    if path.len() > PATH_MAX { fail Refusal { reason: "That path is too long, so use a shorter one." } }
+    if path.starts_with("/") {
+        fail Refusal { reason: "Use a path inside the project folder, such as \"src/main.py\", without \"/\" at the start." }
+    }
+    let names: Vec<str> = []
+    for name in path.split("/") {
+        if name == "." { continue }
+        if name_problem(name) is .Some(reason) { fail Refusal { reason: reason.clone() } }
+        names.push(name.clone())
+    }
+    names
+}
+
+/// Why the tools don't use a file or folder with this name.
+priv fn name_problem(name: str) -> Option<str> {
+    if name.is_empty() { return .Some("Put exactly one \"/\" between names, as in \"src/main.py\".") }
+    if name.len() > NAME_MAX { return .Some("That name is too long, so use a shorter one.") }
+    if name == ".." { return .Some("Use a path inside the project folder, without \"..\".") }
+    if name.starts_with("~") { return .Some("Use a path inside the project folder, without \"~\".") }
+    if name.starts_with(" ") || name.ends_with(" ") { return .Some("Remove the spaces around the names in the path.") }
+    let first = true
+    for c in name.chars() {
+        if first && is_dot(c) {
+            return .Some("Hidden files and folders are off limits, so use a name that doesn't start with a dot.")
+        }
+        if c == '\\' || is_slash_lookalike(c) { return .Some("Use a plain \"/\" between names, as in \"src/main.py\".") }
+        if is_invisible(c) { return .Some("Use only visible characters in the path.") }
+        first = false
+    }
+    .None
+}
+
+/// A full stop, or a character that looks like one or several.
+priv fn is_dot(c: u32) -> bool {
+    c == '.' || c is 0x2024 | 0x2025 | 0x2026 | 0x3002 | 0xfe52 | 0xff0e | 0xff61
+}
+
+priv fn is_slash_lookalike(c: u32) -> bool { c is 0x2044 | 0x2215 | 0x29f8 | 0xff0f }
+
+/// Control characters, and characters that take no space or turn text around. They would let a name
+/// look like another one to the user, and disks in the older Mac format ignore some of them, so that
+/// a name with one in front of ".git" would open ".git".
+priv fn is_invisible(c: u32) -> bool {
+    c < 0x20 || c >= 0x7f && c < 0xa0 || c is 0xad | 0x34f | 0x61c | 0x180e | 0xfeff
+        || c >= 0x200b && c <= 0x200f || c >= 0x2028 && c <= 0x202e || c >= 0x2060 && c <= 0x206f
+        || c >= 0xfff0 && c <= 0xfffb || c >= 0xe0000 && c <= 0xe0fff
+}

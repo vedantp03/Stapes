@@ -1,0 +1,9 @@
+/// The file tools a model may use, inside one folder. Nothing here can reach outside that folder.
+Package {
+    name: "workspace"
+    caps: [.Fs]
+    test_caps: [.Env, .Fs, .Process, .Scheduler]
+    deps: [Dep { name: "domain", source: .Path { path: "../domain" } }]
+    // `std.os.Libc` opens a name relative to a folder that is already open. The rest is `Attributes`.
+    ffi: Ffi { symbols: ["fcopyfile"] }
+}

@@ -1,0 +1,450 @@
+namespace wire
+
+priv const STREAM_HEAD: str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: close\r\n"
+priv const CUT_SHORT_MESSAGE: str = "The engine stopped before the reply was finished."
+priv const UNREADABLE_MESSAGE: str = "The engine sent a reply that could not be read."
+priv const TOO_LONG_MESSAGE: str = "The engine sent a line that is too long to be a real reply."
+
+/// The events when the socket hands over `raw` in pieces that end at `cuts`, and then closes.
+priv fn decode_cut(raw: [u8], cuts: [u64]) -> Vec<Event> {
+    let d = Decoder.new()
+    let out: Vec<Event> = []
+    let at: u64 = 0
+    for cut in cuts {
+        d.feed(raw[at..cut], mut out)
+        at = cut
+    }
+    d.feed(raw[at..], mut out)
+    d.finish(mut out)
+    out
+}
+
+priv fn decode(raw: [u8]) -> Vec<Event> { decode_cut(raw, []) }
+
+priv fn decode_bytewise(raw: [u8]) -> Vec<Event> {
+    decode_cut(raw, std.Vec.from_fn(raw.len()) { i => i })
+}
+
+/// An event stream whose body is cut into chunks of `size` bytes, wherever that falls.
+priv fn chunked(body: str, size: u64) -> std.bytes.Bytes {
+    let bytes = std.bytes.of_str(body)
+    let out = std.bytes.Bytes.new()
+    out.push_str(STREAM_HEAD)
+    out.push_str("Transfer-Encoding: chunked\r\n\r\n")
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.num.min(at + size, bytes.len())
+        out.push_hex(end - at, 1, .Lower)
+        out.push_str("\r\n")
+        out.push_bytes(bytes.view_of()[at..end])
+        out.push_str("\r\n")
+        at = end
+    }
+    out.push_str("0\r\n\r\n")
+    out
+}
+
+/// An event stream that ends when the socket closes.
+priv fn to_close(body: str) -> str { "$STREAM_HEAD\r\n$body" }
+
+priv fn delta(text: str) -> str {
+    "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"local\",\"choices\":[{\"index\":0,\"delta\":{\"content\":${std.json.encode(text)}},\"finish_reason\":null}]}\n\n"
+}
+
+priv fn stop() -> str {
+    "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+}
+
+priv fn usage() -> str {
+    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7,\"total_tokens\":18}}\n\n"
+}
+
+priv const DONE: str = "data: [DONE]\n\n"
+
+/// The body the engine sends for these pieces of text.
+priv fn reply(pieces: [str]) -> str {
+    let body = "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n"
+    for piece in pieces { body.push(delta(piece)) }
+    "$body${stop()}${usage()}$DONE"
+}
+
+/// All answer text and all thinking text, in the order they arrived.
+priv fn joined(events: [Event]) -> (str, str) {
+    let text = ""
+    let reasoning = ""
+    for event in events {
+        if event is .Text(t) { text.push(t) }
+        if event is .Reasoning(t) { reasoning.push(t) }
+    }
+    (text, reasoning)
+}
+
+/// Every stream must end once, and end last.
+priv fn assert_ends_once(events: [Event]) {
+    assert events.len() > 0
+    for i in 0..events.len() {
+        assert (events[i] is .Done(_) || events[i] is .Failed(_)) == (i + 1 == events.len())
+    }
+}
+
+/// A reply with everything a real one has: thinking, an emoji cut by JSON escapes, code and quotes.
+priv fn realistic() -> str {
+    reply(["<th", "ink>\nThe user wants ", "a \u{1f30a}.\n</", "think>", "\n\nHere: \u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467} ", "if a < b && \"c\\d\" {\n\t", "caf\u{e9} \u{65e5}\u{672c}", " }"])
+}
+
+test "a realistic reply decodes to its text, thinking and token count" {
+    let events = decode(chunked(realistic(), 300))
+    assert events[0] == Event.Status(200)
+    assert joined(events) == ("\n\nHere: \u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467} if a < b && \"c\\d\" {\n\tcaf\u{e9} \u{65e5}\u{672c} }", "\nThe user wants a \u{1f30a}.\n")
+    assert events[events.len() - 2] == Event.Usage(7)
+    assert events[events.len() - 1] == Event.Done("stop")
+    assert_ends_once(events)
+}
+
+test "one byte at a time gives the same events" {
+    let raw = chunked(realistic(), 300)
+    assert decode_bytewise(raw) == decode(raw)
+}
+
+test "every way to cut the stream in two gives the same events" {
+    let raw = chunked(reply(["<think>a\u{1f30a}</think>", "b\u{e9} < c"]), 37)
+    let whole = decode(raw)
+    for cut in 0..raw.len() {
+        if decode_cut(raw, [cut]) != whole { std.test.fail_msg("cut at $cut") }
+    }
+    assert joined(whole) == ("b\u{e9} < c", "a\u{1f30a}")
+}
+
+test "random socket reads and random chunk sizes give the same events" (seed: u64) {
+    let tape = std.tape.fresh(seed)
+    let whole = decode(chunked(realistic(), 1_000_000))
+    for _ in 0..25 {
+        let raw = chunked(realistic(), tape.uint_span(1, 90))
+        let cuts: Vec<u64> = []
+        let at: u64 = 0
+        while at < raw.len() {
+            cuts.push(at)
+            at += tape.uint_span(1, 200)
+        }
+        assert decode_cut(raw, cuts) == whole
+    }
+}
+
+test "a damaged stream still ends exactly once" (seed: u64) {
+    let tape = std.tape.fresh(seed)
+    for _ in 0..60 {
+        let raw = chunked(realistic(), tape.uint_span(1, 400))
+        for _ in 0..tape.uint_span(1, 4) {
+            raw.set(tape.pick(raw.len()), tape.pick(256).to_u8())
+        }
+        raw.truncate(tape.uint_span(0, raw.len()))
+        let events = decode(raw)
+        assert_ends_once(events)
+        assert decode_bytewise(raw) == events
+    }
+}
+
+test "emoji survive being cut anywhere, raw or escaped" {
+    let raw = "$STREAM_HEAD\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"\u{1f30a} \\ud83c\\udf0a\"}}]}\n\n$DONE"
+    assert joined(decode_bytewise(raw)).0 == "\u{1f30a} \u{1f30a}"
+    assert joined(decode_bytewise(chunked("${delta("\u{1f30a}")}$DONE", 1))).0 == "\u{1f30a}"
+}
+
+test "a think tag cut at any point is still a tag" {
+    let whole = "<think>why</think>because"
+    for a in 0..whole.len() {
+        for b in a..whole.len() {
+            let events = decode(to_close(reply([whole[..a].clone(), whole[a..b].clone(), whole[b..].clone()])))
+            assert joined(events) == ("because", "why")
+        }
+    }
+}
+
+test "text that only looks like a tag stays text" {
+    for text in ["a < b", "<", "<th", "<thing>", "x <thin", "<<think", "</think", "1 <th 2"] {
+        // In one piece, and one character at a time.
+        let letters = [text[i..i + 1].clone() for i in 0..text.len()]
+        for body in [reply([text.clone()]), reply(letters)] {
+            let shown = joined(decode(to_close(body)))
+            assert shown.0 == text && shown.1 == ""
+        }
+    }
+}
+
+test "a held piece of a tag is shown before the reply ends" {
+    let error = "data: {\"error\":{\"message\":\"out of memory\"}}\n\n"
+    let events = decode(to_close("${delta("a <thi")}$error"))
+    assert events == [Event.Status(200), Event.Text("a "), Event.Text("<thi"), Event.Failed("out of memory")]
+}
+
+test "thinking that never closes is all reasoning" {
+    let events = decode(to_close(reply(["<think>hmm", " </thi"])))
+    assert joined(events) == ("", "hmm </thi")
+    assert events[events.len() - 1] == Event.Done("stop")
+}
+
+test "thinking sent in its own field is reasoning" {
+    let body = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"why\",\"content\":null}}]}\n\n"
+    assert joined(decode(to_close("$body${reply(["because"])}"))) == ("because", "why")
+    // Text held back as a possible tag still comes before thinking that arrived after it.
+    let events = decode(to_close("${delta("a <th")}$body$DONE"))
+    assert events == [Event.Status(200), Event.Text("a "), Event.Text("<th"), Event.Reasoning("why"), Event.Done("")]
+}
+
+test "bare LF line endings work everywhere" {
+    let lf = "HTTP/1.1 200 OK\ntransfer-encoding: chunked\ncontent-type: text/event-stream\n\n"
+    let body = delta("hi")
+    let size = std.bytes.Bytes.new()
+    size.push_hex(body.len(), 1, .Upper)
+    let events = decode("$lf${size.to_str()?}\n$body\nd\n${DONE[..13]}\n0\n\n")
+    assert events == [Event.Status(200), Event.Text("hi"), Event.Done("")]
+}
+
+test "CRLF line endings work inside the event stream" {
+    let body = reply(["hi"]).replace("\n", "\r\n")
+    let events = decode_bytewise(chunked(body, 50))
+    assert joined(events).0 == "hi"
+    assert events[events.len() - 1] == Event.Done("stop")
+}
+
+test "comments, blank lines and other fields are ignored" {
+    let hi = "data:{\"choices\":[{\"delta\":\ndata: {\"content\":\"hi\"}}]}\n\n"
+    let events = decode(to_close(": ping\n\n\n\nevent: message\nid: 4\nretry: 10\n$hi: ping\n\n$DONE"))
+    assert events == [Event.Status(200), Event.Text("hi"), Event.Done("")]
+}
+
+test "a reply cut off by the token limit says so" {
+    let events = decode(to_close("${delta("a")}${stop().replace("stop", "length")}$DONE"))
+    assert events[events.len() - 1] == Event.Done("length")
+}
+
+test "a reply without a token count is fine" {
+    assert decode(to_close("${delta("a")}${stop()}$DONE")) == [Event.Status(200), Event.Text("a"), Event.Done("stop")]
+}
+
+test "an error in the middle of a reply keeps the text so far" {
+    let want = [Event.Status(200), Event.Text("Once"), Event.Failed("GPU error")]
+    for error in [
+        "data: {\"error\":{\"message\":\"GPU error\",\"type\":\"server_error\"}}\n\n",
+        "data: {\"error\":\"GPU error\"}\n\n",
+        "{\"error\":{\"message\":\"GPU error\"}}",
+    ] {
+        // Text after the error must not appear.
+        assert decode(chunked("${delta("Once")}$error", 64)) == want
+        assert decode(chunked("${delta("Once")}$error\n\n${reply([" more"])}", 64)) == want
+    }
+}
+
+test "an HTTP error gives the engine's own message" {
+    let body = "{\"error\":{\"message\":\"messages must not be empty\",\"type\":\"invalid_request_error\"}}"
+    let raw = "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+    let want = [Event.Status(400), Event.Failed("messages must not be empty")]
+    assert decode(raw) == want
+    assert decode_bytewise(raw) == want
+    // Without a length, and with the message as a plain string on several lines.
+    assert decode("HTTP/1.1 400 Bad Request\r\n\r\n{\n  \"error\": \"messages must not be empty\"\n}\n") == want
+}
+
+test "an HTTP error without a message gives its number" {
+    let want = [Event.Status(503), Event.Failed("The engine answered with HTTP error 503.")]
+    assert decode("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n") == want
+    assert decode("HTTP/1.1 503 Service Unavailable\r\n\r\n<h1>Busy</h1>") == want
+    assert decode("HTTP/1.1 503 Service Unavailable\r\nContent-Le") == want
+    assert decode("HTTP/1.1 503\r\nContent-Length: 900\r\n\r\n{\"error\":{\"mess") == want
+}
+
+test "a socket that closes early is a failure, wherever it happens" {
+    let raw = chunked(reply(["Hello"]), 80)
+    let end = std.bytes.find(raw, 0, raw.len(), b"\"stop\"")
+    for cut in 1..end {
+        let events = decode(raw.view_range(0, cut))
+        assert_ends_once(events)
+        assert events[events.len() - 1] == Event.Failed(CUT_SHORT_MESSAGE)
+    }
+}
+
+test "a socket that closes before any answer is a failure" {
+    assert decode(b"") == [Event.Failed("The engine closed the connection without answering.")]
+}
+
+test "a stream that stops without saying it is finished is a failure" {
+    let want = [Event.Status(200), Event.Text("Hel"), Event.Failed(CUT_SHORT_MESSAGE)]
+    assert decode(to_close(delta("Hel"))) == want
+    assert decode(to_close("${delta("Hel")}data: {\"choices\":[{\"del")) == want
+    assert decode(chunked(delta("Hel"), 9)) == want
+    assert decode(chunked("", 9)) == [Event.Status(200), Event.Failed(CUT_SHORT_MESSAGE)]
+}
+
+test "a stream that gave its reason is finished even without DONE" {
+    assert decode(to_close("${delta("a")}${stop()}")) == [Event.Status(200), Event.Text("a"), Event.Done("stop")]
+}
+
+test "the last event counts even without its blank line" {
+    let body = "${delta("a")}data: [DONE]"
+    let raw = "${STREAM_HEAD}Content-Length: ${body.len()}\r\n\r\n$body"
+    assert decode(raw) == [Event.Status(200), Event.Text("a"), Event.Done("")]
+}
+
+test "nothing follows the end" {
+    let d = Decoder.new()
+    let out: Vec<Event> = []
+    d.feed(to_close("$DONE${reply(["late"])}"), mut out)
+    assert out == [Event.Status(200), Event.Done("")]
+    d.feed(to_close(reply(["again"])), mut out)
+    d.finish(mut out)
+    d.finish(mut out)
+    assert out.len() == 2
+}
+
+test "the end is known without waiting for the socket to close" {
+    let d = Decoder.new()
+    let out: Vec<Event> = []
+    d.feed("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\n\r\n{\"status\":\"ok\"}", mut out)
+    assert out == [Event.Status(200), Event.Done("")]
+}
+
+test "a health answer is ready in every framing" {
+    let want = [Event.Status(200), Event.Done("")]
+    assert decode("HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\nf\r\n{\"status\":\"ok\"}\r\n0\r\n\r\n") == want
+    assert decode("HTTP/1.0 200 OK\r\n\r\n{\"status\":\"ok\",\"active\":0}") == want
+    assert decode("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n") == want
+    assert decode("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok") == want
+}
+
+test "chunk extensions and trailers are skipped" {
+    let raw = "${STREAM_HEAD}Transfer-Encoding: chunked\r\n\r\n00e;name=\"v\"\r\n$DONE\r\n0\r\nX-Sum: 1\r\n\r\n"
+    assert decode(raw) == [Event.Status(200), Event.Done("")]
+}
+
+test "a reply that isn't HTTP, chunks or JSON is a failure" {
+    for raw in ["SSH-2.0-OpenSSH_9.0\r\n", "HTTP/1.1 OK\r\n", "HTTP/1.1 2000 OK\r\n", "\r\n"] {
+        assert decode(raw) == [Event.Failed(UNREADABLE_MESSAGE)]
+    }
+    for rest in [
+        "no colon here\r\n",
+        "Content-Length: many\r\n",
+        "Transfer-Encoding: chunked\r\n\r\nzz\r\n",
+        "Transfer-Encoding: chunked\r\n\r\nffffffffffffffffff\r\n",
+        "Transfer-Encoding: chunked\r\n\r\n1\r\nab\r\n",
+        "\r\ndata: {\"choices\": nope}\n\n",
+        "\r\ndata: 7\n\n",
+    ] {
+        assert decode("HTTP/1.1 200 OK\r\n$rest") == [Event.Status(200), Event.Failed(UNREADABLE_MESSAGE)]
+    }
+}
+
+/// Feeds `start`, then the same 4 KiB again and again, and gives the events after 8 MiB.
+/// The decoder may never hold on to more than 2 MiB of it.
+priv fn flood(start: str, filler: str) -> Vec<Event> {
+    let d = Decoder.new()
+    let out: Vec<Event> = []
+    let block = filler.repeat(4096 / filler.len())
+    d.feed(start, mut out)
+    for _ in 0..2048 {
+        d.feed(block, mut out)
+        assert d.head.len() + d.body.len() + (d.data ?? "").len() <= 2_097_152
+    }
+    out
+}
+
+test "a header, line or event that never ends is refused" {
+    assert flood("", "H") == [Event.Failed(TOO_LONG_MESSAGE)]
+    assert flood("HTTP/1.1 200 OK\r\nX: ", "a") == [Event.Status(200), Event.Failed(TOO_LONG_MESSAGE)]
+    assert flood("HTTP/1.1 200 OK\r\n", "X: y\r\n") == [Event.Status(200), Event.Failed(TOO_LONG_MESSAGE)]
+    assert flood("${STREAM_HEAD}Transfer-Encoding: chunked\r\n\r\n", "0") == [Event.Status(200), Event.Failed(TOO_LONG_MESSAGE)]
+    assert flood("$STREAM_HEAD\r\ndata: ", "a") == [Event.Status(200), Event.Failed(TOO_LONG_MESSAGE)]
+    assert flood("$STREAM_HEAD\r\n", "data: a\n") == [Event.Status(200), Event.Failed(TOO_LONG_MESSAGE)]
+}
+
+test "a huge error page is cut, not kept" {
+    let events = flood("HTTP/1.1 500 Oops\r\n\r\n", "<p>")
+    assert events == [Event.Status(500)]
+}
+
+test "a long reply is not too long" {
+    let paragraph = "All work and no play. ".repeat(100)
+    // Small chunks, so that the chunk sizes alone add up to more than the limit for headers.
+    let events = decode(chunked(reply([paragraph.clone() for _ in 0..500]), 24))
+    assert joined(events).0.len() == paragraph.len() * 500
+    assert events[events.len() - 1] == Event.Done("stop")
+}
+
+test "a think tag inside the answer is only text" {
+    let code = "Use `re.sub(r\"<think>.*?</think>\", \"\", s)` to drop it."
+    for text in [code, "The <think> tag opens it.", "a </think> b"] {
+        let letters = [text[i..i + 1].clone() for i in 0..text.len()]
+        assert joined(decode(to_close(reply([text.clone()])))) == (text.clone(), "")
+        assert joined(decode(to_close(reply(letters)))) == (text.clone(), "")
+        assert joined(decode(to_close(reply(["\n<think>why</think>", text.clone()])))) == ("\n${text}", "why")
+    }
+}
+
+test "headers may be as long however they are cut" {
+    let filler = "x".repeat(40_000)
+    let raw = std.bytes.of_str("HTTP/1.1 200 OK\r\nX-Long: $filler\r\n\r\n${reply(["hi"])}")
+    assert decode_bytewise(raw) == decode(raw)
+    assert joined(decode(raw)) == ("hi", "")
+}
+
+test "an error message is made short and printable" {
+    let long = "bad \u{1b}[31m\nthing ${"\u{1f30a}".repeat(5000)}"
+    let events = decode(to_close("data: {\"error\":{\"message\":${std.json.encode(long)}}}\n\n"))
+    assert events.len() == 2
+    if events[1] is .Failed(message) {
+        assert message.starts_with("bad [31m thing \u{1f30a}")
+        assert message.len() < 310 && message.ends_with("...")
+    } else { std.test.fail_msg("not a failure") }
+}
+
+test "a reply whose model finished is finished, even if the closing lines are lost" {
+    let body = chunked(reply(["all of it"]), 1_000_000)
+    let events = decode(body.view_range(0, std.bytes.find(body, 0, body.len(), b"[DONE]")))
+    assert joined(events) == ("all of it", "")
+    assert events[events.len() - 1] == Event.Done("stop")
+}
+
+test "an odd token count doesn't spoil a reply" {
+    let odd = "data: {\"choices\":[],\"usage\":{\"completion_tokens\":7.0}}\n\n"
+    let events = decode(to_close("${delta("fine")}${stop()}${odd}data: [DONE]\n\n"))
+    assert joined(events) == ("fine", "")
+    assert events[events.len() - 1] == Event.Done("stop")
+}
+
+priv fn call_part(index: u64, id: str, name: str, args: str) -> str {
+    let head = if id.is_empty() { "" } else { "\"id\":\"$id\",\"type\":\"function\"," }
+    let named = if name.is_empty() { "" } else { "\"name\":\"$name\"," }
+    "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":$index,${head}\"function\":{${named}\"arguments\":${std.json.encode(args)}}}]},\"finish_reason\":null}]}\n\n"
+}
+
+priv fn wants_tools() -> str { "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n${usage()}data: [DONE]\n\n" }
+
+test "a tool call arrives whole, after the text and before the end" {
+    let body = "${delta("Let me look.")}${call_part(0, "c1", "read_file", "{\"path\":\"a.txt\"}")}${wants_tools()}"
+    let want = [Event.Status(200), Event.Text("Let me look."), Event.Usage(7), Event.Call { id: "c1", name: "read_file", arguments: "{\"path\":\"a.txt\"}" }, Event.Done("tool_calls")]
+    assert decode(to_close(body)) == want
+    assert decode(chunked(body, 7)) == want
+}
+
+test "calls sent in pieces and out of turn are put together" {
+    let body = "${call_part(0, "c1", "write_file", "{\"pa")}${call_part(1, "c2", "list_files", "")}${call_part(0, "", "", "th\":\"x\"}")}${call_part(1, "", "", "{}")}${wants_tools()}"
+    let calls = [e.clone() for e in decode(to_close(body)) if e is .Call { .. }]
+    assert calls == [Event.Call { id: "c1", name: "write_file", arguments: "{\"path\":\"x\"}" }, Event.Call { id: "c2", name: "list_files", arguments: "{}" }]
+}
+
+test "a reply that breaks off never hands over half a call" {
+    let part = call_part(0, "c1", "write_file", "{\"path\":\"x\",\"content\":\"half")
+    for body in [part, "${part}data: {\"error\":{\"message\":\"out of memory\"}}\n\n"] {
+        let events = decode(to_close(body))
+        assert_ends_once(events)
+        assert events[events.len() - 1] is .Failed(_)
+        for e in events { assert !(e is .Call { .. }) }
+    }
+}
+
+test "a flood of calls is refused" {
+    let body = std.text.join([call_part(i, "c$i", "list_files", "{}") for i in 0..200], "")
+    let events = decode(to_close("$body${wants_tools()}"))
+    assert events[events.len() - 1] == Event.Failed(UNREADABLE_MESSAGE)
+    let far = decode(to_close("${call_part(18_446_744_073_709_551_615, "c", "list_files", "{}")}${wants_tools()}"))
+    assert far[far.len() - 1] == Event.Failed(UNREADABLE_MESSAGE)
+}

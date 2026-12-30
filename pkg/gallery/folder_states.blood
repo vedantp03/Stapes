@@ -1,0 +1,142 @@
+/// Chats that work in a project folder, with a helpful model and with a hostile one.
+namespace gallery
+
+priv const SITE: str = "/projects/heart-rate-site"
+
+priv const HELLO: str = """
+    \"\"\"Says hello, and how fast a heart beats.\"\"\"
+
+    import sys
+
+    RESTING = 72
+
+
+    def greet(name: str, rate: int = RESTING) -> str:
+        return f"Hello {name}, your heart beats {rate * 60 * 24:,} times a day."
+
+
+    if __name__ == "__main__":
+        print(greet(sys.argv[1] if len(sys.argv) > 1 else "you"))
+    """
+
+priv const PAGE: str = """
+    <!doctype html>
+    <html lang="en">
+    <head>
+      <meta charset="utf-8">
+      <title>Heart rate</title>
+      <link rel="stylesheet" href="style.css">
+    </head>
+    <body>
+      <h1>Heart rate</h1>
+      <p>Your resting rate is <b id="rate">72</b> beats a minute.</p>
+      <script src="rate.js"></script>
+    </body>
+    </html>
+    """
+
+priv fn change(path: str, creates: bool, before: str, after: str) -> domain.FileChange {
+    domain.FileChange { path: path.clone(), creates, before: before.clone(), after: after.clone() }
+}
+
+priv fn call(name: str, path: str, state: domain.CallState, result: str) -> domain.ToolCall {
+    domain.ToolCall { id: "call", name: name.clone(), arguments: "{\"path\": \"$path\"}", state, result: result.clone() }
+}
+
+priv fn writes(state: domain.CallState, move made: domain.FileChange) -> domain.ToolCall {
+    domain.ToolCall { change: .Some(move made), ..call("write_file", "", state, "") }
+}
+
+priv fn step(text: str, move calls: Vec<domain.ToolCall>) -> domain.ChatMessage {
+    domain.ChatMessage { role: .Assistant, text: text.clone(), calls: move calls }
+}
+
+/// A chat in a folder. Its reply is still running when `live`.
+priv fn working(asked: str, live: bool, move steps: Vec<domain.ChatMessage>) -> view.State {
+    let s = usual()
+    let c = chat(12, asked, [said(asked)])
+    c.folder = SITE
+    c.messages.append_cloned(steps)
+    put_first(mut s, move c)
+    s.selected = .Some(0)
+    s.replying = live
+    s.replying_in = 12
+    s
+}
+
+priv fn asks(asked: str, move made: domain.FileChange) -> view.State {
+    working(asked, true, [step("I read the page. This is the change I want to make.", [writes(.Asking, move made)])])
+}
+
+/// The state at the usual size and at the smallest the window can be.
+priv fn both(mut out: Vec<Shot>, name: str, s: view.State) {
+    out.push(Shot { name: name.clone(), state: s.clone() })
+    out.push(Shot { name: "$name-minimum", state: s.clone(), w: 760.0, h: 480.0 })
+}
+
+priv fn numbered(count: u64, word: str) -> str {
+    let out = ""
+    for i in 0..count { out.push("    ${word}_$i = measure(sensor=$i, seconds=${i % 60}, label=\"$word\")\n") }
+    out
+}
+
+priv fn folder_shots(mut out: Vec<Shot>) {
+    both(mut out, "40-folder-offer", usual())
+    let chosen = usual()
+    chosen.folder = SITE
+    both(mut out, "41-folder-chosen", chosen)
+    chosen.folder = "/Volumes/Archive/${"Projects that never quite end/".repeat(9)}A folder whose own name is long enough to need shortening as well"
+    both(mut out, "42-folder-long-path", chosen)
+
+    let wider = PAGE.replace("<b id=\"rate\">72</b>", "<b id=\"rate\">64</b>")
+    let made = change("index.html", false, PAGE, wider)
+    let steps: Vec<domain.ChatMessage> = [
+        step("I'll look at what is there first.", [call("list_files", ".", .Done, "index.html"), call("read_file", "index.html", .Done, PAGE), call("read_file", "rates.csv", .Failed, "There is no file called rates.csv in this folder.")])
+        step("", [writes(.Done, made.clone())])
+        step("", [writes(.Refused, change("style.css", false, "h1 { color: red }\n", "h1 { color: blue }\n")), call("edit_file", "rate.js", .Done, "The file already has exactly this text.")])
+    ]
+    steps[2].calls[0].result = "${view.SAID_NO} Ask what they want instead."
+    let ended = steps.clone()
+    ended.push(reply("The page now shows **64** beats a minute. I left the colours as they were.\n\nOpen `index.html` to see it."))
+    let done = working("Set the resting rate on the page to 64, and make the heading blue", false, move ended)
+    both(mut out, "43-steps-done", done)
+    done.open_call = .Some(view.CallSpot { spot: view.Spot { chat: 12, message: 2 }, call: 0 })
+    both(mut out, "44-change-open", done)
+
+    steps.push(step("", []))
+    both(mut out, "45-step-working", working("Set the resting rate on the page to 64, and make the heading blue", true, steps.clone()))
+    steps[3].text = "Now I'll check the other files."
+    steps[3].calls = [call("read_file", "rate.js", .Pending, ""), call("read_file", "style.css", .Pending, "")]
+    both(mut out, "46-call-running", working("Set the resting rate on the page to 64, and make the heading blue", true, move steps))
+
+    both(mut out, "47-ask-create", asks("Write a small script that says hello", change("tools/hello.py", true, "", HELLO)))
+    both(mut out, "48-ask-change", asks("Set the resting rate on the page to 64", move made))
+
+    let bad_name = "notes\u{202E}txt.\u{200B}sh"
+    both(mut out, "49-hostile-path", asks("Write my notes", change("a folder  with/${"very-long-parts/".repeat(8)}$bad_name", true, "", "Remember the milk.\n")))
+    let bad = "# Totals\nis_admin = False\u{202E}\u{2066} # checked \u{2069}\u{2066}\ntotal\u{200B} = 1\nprice\t= 3 \nname = \"\u{5D0}\u{5D1}\" == 5 + \"\u{5D2}\u{5D3}\"\nz${"\u{310}".repeat(30)}algo = 2\nbell\u{7} = \"\u{1B}[2Jgone\"\r\nend = 1"
+    both(mut out, "50-hostile-text", asks("Add up the totals", change("totals.py", false, "# Totals\nis_admin = False\ntotal = 1\nprice = 3\nend = 1\n", bad)))
+    both(mut out, "51-spaces-only", asks("Tidy the file", change("rate.py", false, "def rate():\n    beats = 72\n    return beats\n", "def rate():\n\tbeats = 72  \n\treturn beats\n\n")))
+    both(mut out, "52-emptied", asks("Clean up index.html", change("index.html", false, PAGE, "")))
+    both(mut out, "53-line-break-at-end", asks("Fix the last line", change("rate.txt", false, "low 50\nhigh 90\n", "low 50\nhigh 90")))
+    both(mut out, "54-long-change", asks("Rename every sensor", change("firmware/sensors.py", false, numbered(1500, "old"), numbered(1500, "new"))))
+    let top = asks("Rename every sensor", change("firmware/sensors.py", false, numbered(1500, "old"), numbered(1500, "new")))
+    top.scroll = .At { spot: view.Spot { chat: 12, message: 1 }, offset: 0.0 }
+    both(mut out, "55-long-change-start", top)
+
+    let two = working("Split the script in two", true, [step("I'll make two files.", [
+        writes(.Asking, change("greet.py", true, "", "def greet(name):\n    return f\"Hello {name}\"\n"))
+        call("write_file", "main.py", .Pending, "")
+    ])])
+    both(mut out, "56-two-changes", two)
+    // Another chat is open while this one waits.
+    two.selected = .Some(1)
+    both(mut out, "57-waits-elsewhere", two)
+    // The model says it did something, but nothing happened.
+    both(mut out, "59-claims-only", working("Fix the bug in rate.js", false, [
+        step("", [call("read_file", "rate.js", .Done, "let rate = 72")])
+        reply("I fixed the bug in `rate.js`. The rate is now read from the page.")
+    ]))
+    let answer = asks("Set the resting rate on the page to 64", change("index.html", false, PAGE, wider))
+    out.push(Shot { name: "58-focus-allow", state: move answer, tabs: 15 })
+}
