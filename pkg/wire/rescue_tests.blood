@@ -35,7 +35,9 @@ test "a reply that is only a request that can't be read becomes a failed call th
     let quote = "{\"name\": \"write_file\", \"arguments\": {\"path\": \"g.py\", \"content\": \"x'}}"
     // The word "description" in the text of a file is not a description of the tool.
     let package = "{\"name\": \"write_file\", \"arguments\": {\"path\": \"package.json\", \"content\": \"{\"description\": \"x\"}\"}}"
-    for bad in [slash, quote, package, "{\"name\":\"write_file\", oops}", "{ \"name\" : \"write_file\", \"argu"] {
+    // One closing brace too many, at the end, on a line of its own and before the end.
+    let write = "{\"name\": \"write_file\", \"arguments\": {\"path\": \"a.py\", \"content\": \"x\"}}"
+    for bad in [slash, quote, package, "$write}", "$write\n}", "$write}, \"mode\": \"w\"}", "$write]", "{\"name\":\"write_file\", oops}", "{ \"name\" : \"write_file\", \"argu"] {
         for text in ["<tool_call>\n$bad\n</tool_call>", "\n<tools>$bad</tool_call>\n", "<tool_call>$bad"] {
             let .Some(got) = wire.calls_in_text(text, TOOLS, 2) else { fail NotFound {} }
             assert got.text == "" && got.calls.len() == 1
@@ -74,6 +76,9 @@ test "ordinary answers are left alone" {
         "<tool_call>{\"name\": \"read_file\", \"arguments\": {path}}</tool_call> reads a file, and <tool_call>{\"name\": \"write_file\", \"arguments\": {path}}</tool_call>"
         "<tool_call>{\"name\": \"read_file\", oops}</tool_call>\n<tool_call>{\"name\": \"list_files\", oops}</tool_call>", "<tool_call>{\"name\": \"read_file\", oops}\n<tool_call>{\"name\": \"list_files\", oops}"
         "<tools>\n{\"name\": \"read_file\", \"description\": \"Read a text file.\", \"parameters\": {path}}\n</tools>"
+        // Whole objects one after another, a description with a brace too many, and other text after a request.
+        "<tools>\n$READ_SCHEMA\n$READ_SCHEMA\n</tools>", "<tools>$READ_SCHEMA$READ_SCHEMA</tools>", "<tool_call>$READ_A$READ_A</tool_call>", "<tool_call>$READ_A, $READ_A</tool_call>"
+        "<tools>\n$READ_SCHEMA}\n</tools>", "<tools>$READ_SHORT}</tools>", "<tool_call>$READ_A, \"mode\": \"w\"}</tool_call>", "First:\n<tool_call>\n$READ_A\n}\n</tool_call>"
         "It begins <tool_call>{\"name\": \"read_file\", \"argu", "<tool_call>{\"name\": \"read_file\", oops}</tool_call> has a mistake.", "{\"name\": \"read_file\", \"argu"
     ] {
         for shown in [text.clone(), "```\n$text\n```", "Like this:\n\n~~~xml\n$text\n~~~\n\nDone."] {
