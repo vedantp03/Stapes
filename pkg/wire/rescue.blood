@@ -2,8 +2,8 @@
 /// text, so without this the user would see raw JSON and nothing would happen.
 ///
 /// An answer can also be about such requests, so only what can't be anything else counts: a readable call
-/// to a tool that exists, on lines of its own and outside code blocks. A reply that is only a request in broken
-/// JSON is sent back to the model. All other text stays as it is.
+/// to a tool that exists, on lines of its own and outside code blocks. A reply that is only a request in tags,
+/// but in broken JSON, is sent back to the model. All other text stays as it is.
 namespace wire
 
 priv const OPENERS: [str; 2] = ["<tool_call>", "<tools>"]
@@ -18,8 +18,9 @@ pub struct Rescued {
     pub calls: Vec<domain.ToolCall>
 }
 
-/// The requests for one of `tools` in a finished reply's text, or `.None` when it holds none. `taken` is how
-/// many calls the message has already, so that the new ones get names of their own.
+/// The requests for one of `tools` in a finished reply's text, or `.None` when it holds none. One in broken JSON
+/// comes back as `.Failed`, and is not to be run. `taken` is how many calls the message has already, so that the
+/// new ones get names of their own.
 pub fn calls_in_text(text: str, tools: [str], taken: u64) -> Option<wire.Rescued> {
     if read_call(text, tools, taken) is .Some(only) { return .Some(wire.Rescued { text: "", calls: [only] }) }
     let calls: Vec<domain.ToolCall> = []
