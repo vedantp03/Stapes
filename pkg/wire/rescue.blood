@@ -2,11 +2,14 @@
 /// text, so without this the user would see raw JSON and nothing would happen.
 ///
 /// An answer can also be about such requests, so only what can't be anything else counts: a readable call
-/// to a tool that exists, on lines of its own and outside code blocks. All other text stays as it is.
+/// to a tool that exists, on lines of its own and outside code blocks. A reply that is only a request in broken
+/// JSON is sent back to the model. All other text stays as it is.
 namespace wire
 
 priv const OPENERS: [str; 2] = ["<tool_call>", "<tools>"]
 priv const CLOSERS: [str; 2] = ["</tool_call>", "</tools>"]
+/// What the model hears about a request in broken JSON. The user can read it too.
+priv const BROKEN_CALL: str = "The request could not be read, so nothing was done. Send it again as one valid JSON object with \"name\" and \"arguments\", and escape quotes, backslashes and line breaks inside the text."
 
 /// A reply with the tool requests taken out of its text.
 pub struct Rescued {
@@ -36,8 +39,32 @@ pub fn calls_in_text(text: str, tools: [str], taken: u64) -> Option<wire.Rescued
         kept.push(text[at..next])
         at = next
     }
-    if calls.is_empty() { return .None }
+    if calls.is_empty() { return broken_call(text, tools, taken) }
     .Some(wire.Rescued { text: kept.trim().clone(), calls })
+}
+
+/// A reply that is nothing but a request for one of `tools` in broken JSON, as a call that has failed already.
+/// Such a mistake can be in the text of a file, so what the model meant is never guessed.
+priv fn broken_call(text: str, tools: [str], taken: u64) -> Option<wire.Rescued> {
+    let reply = text.trim()
+    let closes = CLOSERS.any { c => reply.ends_with(c) }
+    if !closes && CLOSERS.any({ c => reply.contains(c) }) { return .None }
+    for opener in OPENERS {
+        if !reply.starts_with(opener) { continue }
+        let rest = reply[opener.len()..].trim_start()
+        let object = std.json.Cursor.new(rest)
+        if (try object.skip_value()) is .Ok(_) { return .None }
+        for part in ["{", "\"name\"", ":"] {
+            if !rest.starts_with(part) { return .None }
+            rest = rest[part.len()..].trim_start()
+        }
+        for tool in tools {
+            if rest.starts_with("\"$tool\"") {
+                return .Some(wire.Rescued { text: "", calls: [domain.ToolCall { id: "rescued_$taken", name: tool.clone(), arguments: "{}", state: .Failed, result: BROKEN_CALL }] })
+            }
+        }
+    }
+    .None
 }
 
 /// The object of a request whose lines begin at `at`, and where they end. Small models mix up the closing

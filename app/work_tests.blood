@@ -245,9 +245,18 @@ test "a request written as text is carried out, and its raw form is never kept" 
     assert effects(mut m).starts_with("run /p read_file") && m.ui.replying && turn_at(m, 1).text == "Sure."
 }
 
-test "text that isn't a readable call to one of the tools is an answer, and stays as it was written" {
+test "a request that can't be read sends the model back to try again" {
+    let m = at_work()
+    app.reply_event(mut m, .Text { text: "<tool_call>{\"name\": \"write_file\", oops}</tool_call>" }, 1100u64)
+    app.reply_event(mut m, .Done { reason: "stop" }, 1200u64)
+    assert effects(mut m).contains("ask") && m.ui.replying
+    let turn = turn_at(m, 1)
+    assert turn.text.is_empty() && turn.calls.len() == 1u64 && turn.calls[0].state == .Failed && turn.calls[0].change is .None
+}
+
+test "text that isn't a call to one of the tools is an answer, and stays as it was written" {
     for text in [
-        "<tool_call>{\"name\": \"write_file\", oops}</tool_call>"
+        "<tool_call>{\"name\": \"get_weather\", oops}</tool_call>"
         "{\"name\": \"get_weather\", \"description\": \"The weather in a city.\", \"parameters\": {\"type\": \"object\"}}"
         "{\"name\": \"read_file\", \"parameters\": {\"path\": {\"type\": \"string\"}}}"
         "```\n<tool_call>{\"name\": \"read_file\", \"arguments\": {\"path\": \"a.txt\"}}</tool_call>\n```"

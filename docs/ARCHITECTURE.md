@@ -55,6 +55,7 @@ After that the tags are ordinary text.
 Every stream ends in exactly one `Done` or `Failed`.
 `finish` is called when the socket closes.
 `calls_in_text` only takes a readable call to one of `tools`, either as the whole reply or in tags on lines of its own, outside code blocks.
+When the whole reply is such a call in broken JSON, nothing is done and the model is asked to send it again.
 Every argument of the call has to be text other than just `string` or `object`, so a description of a tool is not taken for a call to it.
 All other text stays exactly as the model wrote it.
 Arguments of earlier calls that aren't JSON go back to the engine as `{}`, because it refuses the whole request otherwise.

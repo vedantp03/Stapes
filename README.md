@@ -6,34 +6,47 @@ Stapes is a small Mac app for chatting with AI models that run on your own compu
 It is written in [Blood](https://github.com/anomalyco/blood) and uses [llama.blood](https://github.com/Heman10x-NGU/llama.blood) to run the models.
 Your chats stay on your Mac: there is no account, no tracking, and no connection to anything but the engine on the same machine.
 
-<!-- TODO: add a screenshot as docs/screenshot.png and show it here. -->
+**[Download Stapes for Mac](https://github.com/vedantp03/Stapes/releases/latest/download/Stapes.zip)** (Apple Silicon, macOS 15 or later)
+
+![Stapes in a project folder: the model asks to change one line of tip.py, with an Allow and a Don't allow button](docs/screenshot.png)
 
 > Stapes is an early experiment.
 > Blood itself is pre-alpha, so expect bugs, and don't rely on Stapes for anything important.
+> So far it has only been tried on one Mac, an M3 Pro with macOS 27.
 
 ## Install
 
 You need a Mac with Apple Silicon and macOS 15 or later.
 
-1. Download `Stapes.zip` from the releases page and unzip it. <!-- TODO: link to the first release -->
+1. Download [`Stapes.zip`](https://github.com/vedantp03/Stapes/releases/latest/download/Stapes.zip) and unzip it.
 2. Move `Stapes.app` to your Applications folder and open it.
-3. macOS stops the first open, because Stapes is not notarized by Apple.
-   Go to System Settings > Privacy & Security, scroll down, and click **Open Anyway**.
+3. [Get a model](#get-a-model), if you don't have one yet.
 
-You only do step 3 once per download.
+The app is signed and notarized, which means that Apple has checked it for malware.
+Each [release](https://github.com/vedantp03/Stapes/releases) has a checksum too.
 If you would rather not trust a download, [build it yourself](#build-from-source).
+
+### Get a model
+
+Stapes doesn't download models.
+It finds the ones you already have from LM Studio, and GGUF files in `~/.stapes/models`.
+
+If you have none, Qwen3 4B is a good first one.
+It is a 2.5 GB download, and these commands in Terminal put it in the right place:
+
+```sh
+mkdir -p ~/.stapes/models && cd ~/.stapes/models
+curl -LO https://huggingface.co/Qwen/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf
+```
+
+Then open the model list in Stapes and click **Rescan**.
 
 ## Use
 
 1. Open the model list and pick a model.
 2. Type a message and send it.
 
-Stapes finds the models you already downloaded with LM Studio.
-It also looks in `~/.stapes/models`, where you can put GGUF files yourself.
-It only reads model files, and never changes or deletes them.
-
-Stapes doesn't download models.
-If you have none, get one with LM Studio or from Hugging Face, such as a `Q4_K_M` file of Qwen3 4B or Llama 3.2 3B.
+Stapes only reads model files, and never changes or deletes them.
 
 While a model is running, **Local server** at the bottom left shows an address where other apps on your Mac can use it too.
 It speaks the OpenAI chat format, and the address changes each time the engine starts.
@@ -53,7 +66,7 @@ In that chat the model can list and read the text files in the folder, and ask t
   Use a folder that is under version control, or a copy.
 
 Use Qwen3 4B or larger for this.
-Over four rounds of five tiny projects, Qwen3 4B passed all 40 checks and Qwen3 0.6B passed 12.
+In a test with five tiny projects, Qwen3 4B passed all 10 checks and Qwen3 0.6B passed 3.
 Even so, models make mistakes, so read a change before you allow it.
 The folder belongs to that one chat, and a new chat starts without one.
 
@@ -89,8 +102,8 @@ Models that can't run still appear in the list, with the reason.
 | | Stapes | How it was measured |
 |---|---|---|
 | Size on disk, with the engine | 4.8 MB | `du` on `Stapes.app` |
-| Launch until the window is on screen | 0.30 s | median of 5 warm launches |
-| Memory when idle, no model loaded | 150 MB | physical footprint, as in Activity Monitor, after 10 seconds |
+| Launch until the window is on screen | 0.34 s | median of 5 warm launches |
+| Memory when idle, no model loaded | 136 MB | physical footprint, as in Activity Monitor, after 10 seconds |
 
 These are for version 0.1.0 on an M3 Pro with 18 GB, running macOS 27.2.1.
 Run `tools/measure.sh /Applications/Stapes.app` to repeat this on your Mac.
@@ -122,9 +135,11 @@ tools/bundle.sh build/stapes ~/Applications build/llama-blood-server-macos-arm64
 open ~/Applications/Stapes.app
 ```
 
-macOS doesn't stop an app that you built yourself, so there is no **Open Anyway** step.
-The exception is a folder that iCloud Drive syncs, often the Desktop and Documents: macOS treats an app made there as a download.
+Don't build into a folder that iCloud Drive syncs, often the Desktop and Documents.
+macOS treats an app there as a download, and won't open one that isn't notarized.
+
 `blood test` runs the tests, and `tools/icon/make.sh` draws the icon again.
+`tools/release.sh` makes the signed download, which needs an Apple developer account.
 
 ## How it is put together
 

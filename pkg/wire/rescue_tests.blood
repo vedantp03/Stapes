@@ -29,6 +29,21 @@ test "several requests keep their order, and all other text stays, also a reques
     assert !got.text.contains("list_files") && !got.text.contains("read_file")
 }
 
+test "a reply that is only a request that can't be read becomes a failed call that says why" {
+    // A backslash that JSON doesn't know, as seen from Qwen3 4B, and a missing quote, as seen from Qwen3 0.6B.
+    let slash = "{\"name\": \"write_file\", \"arguments\": {\"path\": \"README.md\", \"content\": \"```bash\\python tip.py```\"}}"
+    let quote = "{\"name\": \"write_file\", \"arguments\": {\"path\": \"g.py\", \"content\": \"x'}}"
+    for bad in [slash, quote, "{\"name\":\"write_file\", oops}", "{ \"name\" : \"write_file\", \"argu"] {
+        for text in ["<tool_call>\n$bad\n</tool_call>", "\n<tools>$bad</tool_call>\n", "<tool_call>$bad"] {
+            let .Some(got) = wire.calls_in_text(text, TOOLS, 2) else { fail NotFound {} }
+            assert got.text == "" && got.calls.len() == 1
+            let call = got.calls[0]
+            assert call.name == "write_file" && call.id == "rescued_2" && call.arguments == "{}"
+            assert call.state == .Failed && call.result.contains("nothing was done") && call.result.contains("Send it again")
+        }
+    }
+}
+
 test "ordinary answers are left alone" {
     for text in [
         "", "Hello.", "Put it between <tools> and </tools> in the file.", "{\"name\": \"Sam\", \"age\": 3}", "Use {braces}.", "<tool_call> is a tag."
@@ -52,7 +67,8 @@ test "ordinary answers are left alone" {
         // A request in the second code block, after one in a list.
         "1. ```sh\n   npm test\n   ```\n\nThe model writes:\n```\n<tool_call>$READ_A</tool_call>\n```"
         // Requests that can't be read.
-        "<tool_call>{bad}</tool_call>", "<tool_call>{\"name\": \"read_file\", \"arguments\": \"a.txt\"}</tool_call>", "<tool_call>{\"name\": \"read_file\", \"argu"
+        "<tool_call>{bad}</tool_call>", "<tool_call>{\"name\": \"read_file\", \"arguments\": \"a.txt\"}</tool_call>", "<tool_call>{\"name\": \"get_weather\", \"argu", "<tool_call>{\"argu"
+        "It begins <tool_call>{\"name\": \"read_file\", \"argu", "<tool_call>{\"name\": \"read_file\", oops}</tool_call> has a mistake.", "{\"name\": \"read_file\", \"argu"
     ] {
         for shown in [text.clone(), "```\n$text\n```", "Like this:\n\n~~~xml\n$text\n~~~\n\nDone."] {
             std.test.assert_eq(shown, wire.calls_in_text(shown, TOOLS, 0) is .None, true)

@@ -1,10 +1,12 @@
 #!/bin/bash
-# Makes OUTDIR/Stapes.app from a built binary, and signs it for this Mac (ad hoc, not notarized).
+# Makes OUTDIR/Stapes.app from a built binary, and signs it.
 #
 #   tools/bundle.sh BINARY OUTDIR [ENGINE_BINARY]
 #
 # ENGINE_BINARY is llama-blood-server from https://github.com/Heman10x-NGU/llama.blood. Without it
 # the app opens but can't load a model.
+# SIGN_IDENTITY is the certificate to sign with, as `security find-identity -v -p codesigning` shows it.
+# Without it the app is signed for this Mac only (ad hoc). `tools/release.sh` makes the public download.
 # A Stapes.app already in OUTDIR is replaced. Anything else with that name is left alone, and
 # nothing outside OUTDIR/Stapes.app is changed.
 set -euo pipefail
@@ -17,6 +19,9 @@ root=$(cd "$(dirname "$0")/.." && pwd -P)
 binary=$1
 engine=${3:-}
 bundle_id=app.stapes.Stapes
+sign=(codesign --force --sign "${SIGN_IDENTITY:--}")
+# Apple only notarizes apps with the hardened runtime and a signed time.
+[[ -z ${SIGN_IDENTITY:-} ]] || sign+=(--options runtime --timestamp)
 
 # Check everything before touching anything, so that a mistake can't cost a working app.
 for program in "$binary" ${engine:+"$engine"}; do
@@ -89,10 +94,10 @@ if [[ -n $engine ]]; then
     server=$app/Contents/Resources/llama-blood-server
     cp -X "$engine" "$server"
     chmod 755 "$server"
-    codesign --force --sign - --identifier "$bundle_id.llama-blood-server" "$server"
+    "${sign[@]}" --identifier "$bundle_id.llama-blood-server" "$server"
     codesign --verify --strict "$server"
 fi
-codesign --force --sign - "$app"
+"${sign[@]}" "$app"
 codesign --verify --strict --deep "$app"
 
 if [[ -d $final ]]; then mv "$final" "$work/old.app"; fi
