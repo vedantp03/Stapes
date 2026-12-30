@@ -101,9 +101,9 @@ Models that can't run still appear in the list, with the reason.
 
 | | Stapes | How it was measured |
 |---|---|---|
-| Size on disk, with the engine | 4.8 MB | `du` on `Stapes.app` |
+| Size on disk, with the engine | 4.9 MB | `du` on `Stapes.app` |
 | Launch until the window is on screen | 0.34 s | median of 5 warm launches |
-| Memory when idle, no model loaded | 136 MB | physical footprint, as in Activity Monitor, after 10 seconds |
+| Memory when idle, no model loaded | 150 MB | physical footprint, as in Activity Monitor, after 10 seconds |
 
 These are for version 0.1.0 on an M3 Pro with 18 GB, running macOS 27.2.1.
 Run `tools/measure.sh /Applications/Stapes.app` to repeat this on your Mac.
