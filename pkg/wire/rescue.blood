@@ -43,28 +43,38 @@ pub fn calls_in_text(text: str, tools: [str], taken: u64) -> Option<wire.Rescued
     .Some(wire.Rescued { text: kept.trim().clone(), calls })
 }
 
-/// A reply that is nothing but a request for one of `tools` in broken JSON, as a call that has failed already.
+/// A reply that is nothing but one request for one of `tools` in broken JSON, as a call that has failed already.
 /// Such a mistake can be in the text of a file, so what the model meant is never guessed.
 priv fn broken_call(text: str, tools: [str], taken: u64) -> Option<wire.Rescued> {
     let reply = text.trim()
-    let closes = CLOSERS.any { c => reply.ends_with(c) }
-    if !closes && CLOSERS.any({ c => reply.contains(c) }) { return .None }
+    let end = reply.len()
+    for closer in CLOSERS { if reply.ends_with(closer) { end = reply.len() - closer.len(); break } }
     for opener in OPENERS {
         if !reply.starts_with(opener) { continue }
-        let rest = reply[opener.len()..].trim_start()
+        let rest = reply[opener.len()..end].trim_start()
+        // Another tag means more than one request, or an answer about them.
+        if OPENERS.any({ mark => rest.contains(mark) }) || CLOSERS.any({ mark => rest.contains(mark) }) { return .None }
         let object = std.json.Cursor.new(rest)
         if (try object.skip_value()) is .Ok(_) { return .None }
-        for part in ["{", "\"name\"", ":"] {
-            if !rest.starts_with(part) { return .None }
-            rest = rest[part.len()..].trim_start()
-        }
+        let .Some(named) = after(rest, ["{", "\"name\"", ":"]) else { return .None }
         for tool in tools {
-            if rest.starts_with("\"$tool\"") {
-                return .Some(wire.Rescued { text: "", calls: [domain.ToolCall { id: "rescued_$taken", name: tool.clone(), arguments: "{}", state: .Failed, result: BROKEN_CALL }] })
-            }
+            let .Some(more) = after(named, ["\"$tool\""]) else { continue }
+            // With a description it says what the tool is, and doesn't call it.
+            if after(more, [",", "\"description\""]) is .Some(_) { return .None }
+            return .Some(wire.Rescued { text: "", calls: [domain.ToolCall { id: "rescued_$taken", name: tool.clone(), arguments: "{}", state: .Failed, result: BROKEN_CALL }] })
         }
     }
     .None
+}
+
+/// What follows `parts` at the start of `text`, with any space between them.
+priv fn after(text: str, parts: [str]) -> Option<str> {
+    let at: u64 = 0
+    for part in parts {
+        if !text[at..].starts_with(part) { return .None }
+        at = text.len() - text[at + part.len()..].trim_start().len()
+    }
+    .Some(text[at..].clone())
 }
 
 /// The object of a request whose lines begin at `at`, and where they end. Small models mix up the closing
