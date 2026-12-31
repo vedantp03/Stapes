@@ -2,6 +2,8 @@
 
 # Stapes
 
+[![BloodPkg](https://bloodpkg.org/badge/vedantp03/stapes.svg)](https://bloodpkg.org/pkg/vedantp03/stapes/)
+
 Stapes is a small Mac app for chatting with AI models that run on your own computer.
 It is written in [Blood](https://github.com/anomalyco/blood) and uses [llama.blood](https://github.com/Heman10x-NGU/llama.blood) to run the models.
 Your chats stay on your Mac: there is no account, no tracking, and no connection to anything but the engine on the same machine.
